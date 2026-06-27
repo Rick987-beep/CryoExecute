@@ -1,0 +1,50 @@
+# execute.toml — cryoexecute configuration (Deribit, single-leg)
+#
+# Copy to execute.toml and adjust.  Use ${ENV_VAR} for secrets.
+# See README.md for full documentation.
+
+[account]
+environment   = "testnet"                        # "testnet" | "production"
+client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+poll_interval_sec  = 2.0                         # fill poll interval (seconds)
+cancel_on_timeout  = true                        # cancel resting orders on failure
+sell_reduce_only   = false                       # default for sell() — close long only
+
+# Option A: use a built-in preset (ignores [[phases]] below)
+# preset = "default"                             # default | fast | patient
+
+[logging]
+level = "INFO"
+
+# Option B: custom phases (1–3 entries, executed in order)
+# pricing: passive | fair | mid | aggressive | mark | top_of_book
+
+[[phases]]
+pricing = "passive"
+duration_sec = 60
+reprice_interval_sec = 10
+
+[[phases]]
+pricing = "fair"
+duration_sec = 60
+fair_aggression = 0.0
+reprice_interval_sec = 10
+
+[[phases]]
+pricing = "aggressive"
+duration_sec = 180
+buffer_pct = 2.0
+reprice_interval_sec = 15
+
+# Optional: different phases for buy vs sell (max 3 each)
+# [[buy_phases]]
+# pricing = "passive"
+# duration_sec = 60
+#
+# [[sell_phases]]
+# pricing = "aggressive"
+# duration_sec = 60
+# buffer_pct = 2.0
