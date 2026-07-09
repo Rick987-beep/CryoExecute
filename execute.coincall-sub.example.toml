@@ -1,0 +1,17 @@
+# execute.coincall-sub.example.toml — CryoExecute Coincall production (sub account)
+#
+# Requires COINCALL_API_KEY_PRODSUB / COINCALL_API_SECRET_PRODSUB in .env.
+
+[account]
+name = "coincall-sub"
+exchange = "coincall"
+environment = "production"
+
+[execution]
+poll_interval_sec = 2.0
+cancel_on_timeout = true
+sell_reduce_only = false
+preset = "fast"
+
+[logging]
+level = "INFO"

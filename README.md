@@ -1,8 +1,22 @@
 # CryoExecute
 
-Execute single Deribit option trades with one command — no exchange API code, no manual repricing, no tick-size math.
+Execute single Deribit or Coincall option trades with one command — no exchange API code, no manual repricing.
 
 You pick the contract and quantity. CryoExecute places limit orders, watches the book, reprices when the market moves, and returns a structured result when the trade finishes (or fails).
+
+**Version 0.2.0** adds Coincall (USD-denominated) as the default exchange. Deribit remains fully supported.
+
+---
+
+## Upgrading from 0.1.x
+
+**Deribit users** with an existing `execute.toml` that sets `client_id` / `client_secret` (and no `exchange` field) are unchanged — config still infers `exchange = "deribit"`.
+
+If you copy the new `execute.example.toml`, set `exchange = "deribit"` and use Deribit credentials, or keep your old file.
+
+**New defaults** in `execute.example.toml`: Coincall production (`exchange = "coincall"`). Paste API keys into `.env` only.
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -32,14 +46,14 @@ You pick the contract and quantity. CryoExecute places limit orders, watches the
 
 ## What this is (and is not)
 
-**CryoExecute is an execution layer.** It connects to Deribit, places limit orders for one option at a time, manages fills, and reports back.
+**CryoExecute is an execution layer.** It connects to Deribit or Coincall, places limit orders for one option at a time, manages fills, and reports back.
 
 | It does | It does not |
 |---------|-------------|
 | Buy or sell one option contract by symbol | Pick strikes or expiries for you |
 | Reprice unfilled orders as the book moves | Run a trading strategy or signals |
 | Walk through 1–3 configurable execution phases | Handle multi-leg spreads atomically |
-| Work on Deribit testnet and production | Support other exchanges |
+| Work on Deribit testnet/production and Coincall production | RFQ / block trades |
 
 All runtime settings — API credentials, execution timing, phase behaviour — live in a **single file**: `execute.toml`.
 
@@ -48,14 +62,14 @@ All runtime settings — API credentials, execution timing, phase behaviour — 
 ## Prerequisites
 
 1. **Python 3.9 or newer**
-2. **A Deribit account** with API access enabled  
-   - [Deribit testnet](https://test.deribit.com) for paper trading  
-   - [Deribit production](https://www.deribit.com) for live trading
-3. **API credentials** — create a key with trade permissions (read + trade; withdraw not required)
-4. **The instrument name** of the option you want to trade (see below)
+2. **A Coincall or Deribit account** with API access and trade permissions
+   - **Coincall** (default): production keys at [coincall.com](https://www.coincall.com)
+   - **Deribit**: [testnet](https://test.deribit.com) for paper trading or [production](https://www.deribit.com) for live
+3. **API credentials** in `.env` (see [Installation](#installation))
+4. **The instrument symbol** for the option you want to trade
 5. **Sufficient margin** on the account for the order
 
-Start on **testnet** until you are comfortable with symbols, quantities, and phase timing.
+For Coincall, start with small size (`0.01` contracts minimum) until you are comfortable with symbols and phase timing.
 
 ---
 
@@ -77,12 +91,14 @@ cp execute.example.toml execute.toml
 cp .env.example .env
 ```
 
-Edit `.env` with your Deribit API credentials (see [Configuration](#configuration)).
+Paste your **Coincall production** API key and secret into `.env` (`COINCALL_API_KEY_PROD`, `COINCALL_API_SECRET_PROD`). No other config changes needed for the default setup.
+
+For Deribit, see the commented `[account]` block in `execute.example.toml`.
 
 Verify the install:
 
 ```bash
-python -m pytest tests/ -v
+python -m pytest tests/ -m "not live" -v
 cryoexecute --help
 ```
 
@@ -92,31 +108,29 @@ cryoexecute --help
 
 ### 1. Configure credentials
 
-In `.env` (testnet example):
+In `.env`:
 
 ```env
-DERIBIT_CLIENT_ID_TEST=your_client_id
-DERIBIT_CLIENT_SECRET_TEST=your_client_secret
+COINCALL_API_KEY_PROD=your_api_key
+COINCALL_API_SECRET_PROD=your_api_secret
 ```
 
-In `execute.toml`:
+`execute.toml` (from `execute.example.toml`) is already set for Coincall production:
 
 ```toml
 [account]
-environment   = "testnet"
-client_id     = "${DERIBIT_CLIENT_ID_TEST}"
-client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+exchange     = "coincall"
+environment  = "production"
+api_key      = "${COINCALL_API_KEY_PROD}"
+api_secret   = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-preset = "fast"    # single aggressive phase — good for first tests
-
-[logging]
-level = "INFO"
+preset = "fast"
 ```
 
-Using `preset = "fast"` avoids configuring phases manually. For production-style execution, switch to `preset = "default"` later.
-
 ### 2. Find an instrument name
+
+Coincall symbols use the `BTCUSD-` prefix, e.g. `BTCUSD-10JUL26-63000-C`. Minimum quantity is **0.01**.
 
 On Deribit, each option has a unique string like `BTC-28MAR26-95000-P`. See [Deribit instrument names](#deribit-instrument-names).
 
@@ -127,13 +141,14 @@ You can copy the name from the Deribit web UI (instrument detail) or from the AP
 **Python:**
 
 ```python
-from cryoexecute import DeribitExecutor
+from cryoexecute import executor_from_config, load_config
 
-ex = DeribitExecutor.from_config_file("execute.toml")
-result = ex.buy("BTC-28MAR26-95000-P", qty=0.1)
+cfg = load_config("execute.toml")
+ex = executor_from_config(cfg)   # CoincallExecutor or DeribitExecutor from config
+result = ex.buy("BTCUSD-10JUL26-63000-C", qty=0.01)
 
 if result.success:
-    print(f"Filled {result.filled_qty} @ {result.avg_price_btc} BTC")
+    print(f"Filled {result.filled_qty} @ {result.avg_price} {result.price_currency}")
 else:
     print(f"Failed: {result.status} — {result.error}")
 ```
@@ -141,10 +156,35 @@ else:
 **CLI:**
 
 ```bash
-cryoexecute --config execute.toml buy BTC-28MAR26-95000-P 0.1
+cryoexecute --config execute.toml buy BTCUSD-10JUL26-63000-C 0.01
 ```
 
 The call **blocks** until the order fills, all phases expire, or an unrecoverable error occurs. Typical duration depends on your phases (e.g. `fast` ≈ 60 seconds, `default` ≈ 7 minutes).
+
+---
+
+## Coincall instrument names
+
+Coincall option symbols follow this pattern:
+
+```
+BTCUSD-10JUL26-63000-C
+│      │       │      └── C = Call, P = Put
+│      │       └── Strike price in USD (63,000)
+│      └── Expiry date (10 July 2026)
+└── Underlying (BTCUSD)
+```
+
+| Part | Example | Meaning |
+|------|---------|---------|
+| Underlying | `BTCUSD` | Bitcoin options |
+| Expiry | `10JUL26` | Expiration: day + month + 2-digit year |
+| Strike | `63000` | Strike in USD |
+| Type | `C` or `P` | Call or put |
+
+**Quantity:** minimum **0.01** contracts.
+
+**Prices:** Coincall quotes premiums in **USD**. Use `result.avg_price` and `result.price_currency == "USD"`.
 
 ---
 
@@ -189,7 +229,7 @@ BTC-28MAR26-100000-C
 | Sell | `ex.sell(symbol, qty)` | Open a short (sell to open) |
 | Sell reduce-only | `ex.sell(symbol, qty, reduce_only=True)` | Close an existing long |
 
-**reduce-only** tells Deribit the order may only **reduce** an open position, not increase or flip it. Use this when closing a long you already hold.
+**reduce-only** tells the exchange the order may only **reduce** an open position, not increase or flip it. Use this when closing a long you already hold.
 
 Default for sells is controlled in config:
 
@@ -206,23 +246,38 @@ When `reduce_only=True`, CryoExecute uses the **close phases** from your config 
 
 Everything goes in **`execute.toml`**. Secrets use `${ENV_VAR}` placeholders expanded from `.env` in the same directory.
 
-### Full example
+### Full example (Coincall production — default)
 
 ```toml
 [account]
-environment   = "testnet"                        # "testnet" | "production"
-client_id     = "${DERIBIT_CLIENT_ID_TEST}"
-client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
-# base_url = "https://test.deribit.com"          # optional override
+exchange     = "coincall"
+environment  = "production"
+api_key      = "${COINCALL_API_KEY_PROD}"
+api_secret   = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-poll_interval_sec  = 2.0                         # how often to check for fills (seconds)
-cancel_on_timeout  = true                        # cancel resting orders when done
-sell_reduce_only   = false                       # default for sell()
-# preset = "default"                             # OR use [[phases]] below
+poll_interval_sec  = 2.0
+cancel_on_timeout  = true
+sell_reduce_only   = false
+preset = "fast"                              # OR use [[phases]] below
 
 [logging]
-level = "INFO"                                   # DEBUG | INFO | WARNING | ERROR
+level = "INFO"
+```
+
+### Full example (Deribit testnet)
+
+```toml
+[account]
+exchange      = "deribit"
+environment   = "testnet"
+client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+poll_interval_sec  = 2.0
+cancel_on_timeout  = true
+sell_reduce_only   = false
 
 [[phases]]
 pricing = "passive"
@@ -246,7 +301,7 @@ reprice_interval_sec = 30
 
 | Section | Purpose |
 |---------|---------|
-| `[account]` | Deribit environment and API credentials |
+| `[account]` | Exchange (`coincall` default, or `deribit`), environment, credentials |
 | `[execution]` | Polling, cleanup, sell default, optional `preset` |
 | `[logging]` | Log verbosity |
 | `[[phases]]` | Shared phases for buy and sell (1–3 entries) |
@@ -257,9 +312,23 @@ reprice_interval_sec = 30
 
 - Use **`execution.preset`** *or* **`[[phases]]`**, not both (preset wins if both are set).
 - Maximum **3 phases** per side.
-- Production credentials: set `environment = "production"` and use `${DERIBIT_CLIENT_ID_PROD}` / `${DERIBIT_CLIENT_SECRET_PROD}` in `.env`.
+- Production Coincall: `environment = "production"` and `COINCALL_API_KEY_PROD` / `COINCALL_API_SECRET_PROD` in `.env`.
+- Production Deribit: `exchange = "deribit"`, `environment = "production"`, and `${DERIBIT_CLIENT_ID_PROD}` / `${DERIBIT_CLIENT_SECRET_PROD}` in `.env`.
 
 **Security:** Add `execute.toml` and `.env` to `.gitignore`. Never commit live API secrets.
+
+### Coincall accounts (named)
+
+Optional `account.name` resolves credentials via `accounts.toml` (see `accounts.example.toml`):
+
+```toml
+[account]
+name = "coincall-main"
+exchange = "coincall"
+environment = "production"
+```
+
+Subaccount: `name = "coincall-sub"` with `COINCALL_API_KEY_PRODSUB` in `.env`.
 
 ---
 
@@ -368,7 +437,7 @@ This happens automatically when:
 1. **`reprice_interval_sec`** elapses within a phase, and the order is not fully filled yet.
 2. The phase **advances** — remaining quantity is re-priced under the new phase’s pricing mode.
 
-Requoting is safe: the order manager polls Deribit before and after each cancel to capture any fills that landed during the transition, so quantity is not double-filled.
+Requoting is safe: the order manager polls the exchange before and after each cancel to capture any fills that landed during the transition, so quantity is not double-filled.
 
 You do not call requote yourself. Tune behaviour with `reprice_interval_sec` (how sticky your price is) and phase `duration_sec` (how long before escalation).
 
@@ -400,14 +469,15 @@ When `preset` is set, any `[[phases]]` in the file are **ignored**.
 ### Load config and create executor
 
 ```python
-from cryoexecute import DeribitExecutor, load_config
+from cryoexecute import executor_from_config, load_config
 
-# Option A: one step
-ex = DeribitExecutor.from_config_file("execute.toml")
-
-# Option B: load config separately (e.g. inspect before trading)
+# Recommended — picks Coincall or Deribit from execute.toml
 cfg = load_config("execute.toml")
-ex = DeribitExecutor.from_config(cfg)
+ex = executor_from_config(cfg)
+
+# Or exchange-specific:
+from cryoexecute import CoincallExecutor, DeribitExecutor
+ex = CoincallExecutor.from_config_file("execute.toml")
 ```
 
 ### Execute trades
@@ -435,9 +505,12 @@ result.symbol
 result.side             # "buy" | "sell"
 result.requested_qty
 result.filled_qty
-result.avg_price_btc    # average fill price in BTC (None if no fill)
-result.fee_btc          # total fees in BTC (None if unavailable)
-result.order_id         # Deribit order ID of the final leg
+result.avg_price_btc    # Deribit fills only (BTC); None on Coincall
+result.fee_btc          # Deribit fees in BTC (None if unavailable)
+result.avg_price        # fill price in native currency (since 0.2.0)
+result.price_currency   # "USD" (Coincall) or "BTC" (Deribit)
+result.fee              # fee in native currency (often None on Coincall)
+result.order_id         # exchange order ID of the final leg
 result.phases_total     # number of phases configured for this direction
 result.elapsed_sec      # wall-clock seconds
 result.error            # human-readable message when not filled (None on success)
@@ -474,13 +547,17 @@ Example output:
 ```json
 {
   "status": "filled",
-  "symbol": "BTC-28MAR26-100000-C",
+  "symbol": "BTCUSD-10JUL26-63000-C",
   "side": "buy",
-  "requested_qty": 0.5,
-  "filled_qty": 0.5,
-  "avg_price_btc": 0.0123,
-  "fee_btc": 0.00015,
-  "order_id": "123456789",
+  "requested_qty": 0.01,
+  "filled_qty": 0.01,
+  "avg_price_btc": null,
+  "fee_btc": null,
+  "avg_price": 211.35,
+  "price_currency": "USD",
+  "fee": null,
+  "fee_currency": null,
+  "order_id": "2075240276628213760",
   "elapsed_sec": 45.2,
   "error": null
 }
@@ -503,10 +580,10 @@ Every `buy()` / `sell()` returns an **`ExecutionResult`**. The **`status`** fiel
 
 **Field notes:**
 
-- `avg_price_btc` — volume-weighted average across fills for this execution.
-- `fee_btc` — trading fees reported by Deribit (always positive magnitude).
-- `order_id` — ID of the active/final order on Deribit; useful for support tickets.
+- `avg_price` + `price_currency` — preferred for exchange-agnostic code (since 0.2.0).
+- `avg_price_btc` / `fee_btc` — populated on Deribit fills; `null` on Coincall.
 - `phases_total` — how many phases were configured for this direction (buy vs close sell).
+- `order_id` — exchange order ID of the active/final leg; useful for support tickets.
 
 There are no numeric error codes in the result object — use `status` plus the `error` string. The CLI maps success to exit code 0/1 only.
 
@@ -669,29 +746,28 @@ cryoexecute/logs/
 | `refused` immediately | Symbol typo? Market open? Any bid/ask on the book? |
 | `failed` after long wait | Phases too passive; try `fast` or lower `duration_sec` on early phases |
 | `partial` fill | Normal in thin markets; reduce size or use more aggressive final phase |
-| `Invalid params` from Deribit | Qty below 0.1 or not a 0.1 increment |
+| `Invalid params` from exchange | Coincall: qty below 0.01; Deribit: qty below 0.1 or not a 0.1 increment |
 | Auth errors | Wrong environment (testnet key on production or vice versa) |
 
 ### Testnet vs production
 
-| | Testnet | Production |
-|---|---------|------------|
-| Config | `environment = "testnet"` | `environment = "production"` |
-| URL | test.deribit.com | www.deribit.com |
-| Funds | Test BTC (free) | Real money |
+| | Coincall testnet | Coincall production | Deribit testnet | Deribit production |
+|---|------------------|---------------------|-----------------|-------------------|
+| Config | `exchange = "coincall"`, `environment = "testnet"` | `environment = "production"` (default) | `exchange = "deribit"`, `environment = "testnet"` | `environment = "production"` |
+| API host | betaapi.coincall.com | api.coincall.com | test.deribit.com | www.deribit.com |
 
-Always verify `environment` matches the API keys in `.env`.
+Always verify `environment` and `exchange` match the API keys in `.env`.
 
 ---
 
 ## Limitations
 
 - **Single leg only** — one symbol per `buy()` / `sell()` call.
-- **Deribit only** — no Coincall, Binance, etc.
 - **Limit orders** — no pure market-order mode; use an `aggressive` phase instead.
 - **Blocking calls** — `buy()` / `sell()` wait until done; not async.
-- **BTC-denominated premiums** — you convert to USD yourself if needed.
+- **No RFQ / block trades** — limit-order execution only.
 - **No position discovery** — you must track what you hold; the library does not choose symbols or sizes.
+- **Coincall fees** — not reported in `ExecutionResult` today.
 
 ---
 
@@ -700,12 +776,14 @@ Always verify `environment` matches the API keys in `.env`.
 ```
 CryoExecute/
 ├── README.md                 User documentation (this file)
+├── CHANGELOG.md              Version history
 ├── AGENTS.md                 Notes for AI coding agents
-├── execute.example.toml      Config template
+├── execute.example.toml      Config template (Coincall production default)
+├── accounts.example.toml     Named account registry template
 ├── .env.example              Credential template
 ├── pyproject.toml            Dependencies
 ├── cryoexecute/              Python package
-└── tests/                    Unit tests
+└── tests/                    Unit + live tests (`pytest -m "not live"` for CI)
 ```
 
 ---

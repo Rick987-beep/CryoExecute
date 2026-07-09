@@ -50,6 +50,7 @@ def test_rejects_missing_credentials(tmp_path):
     toml = textwrap.dedent(
         """
         [account]
+        exchange = "deribit"
         environment = "testnet"
         client_id = ""
         client_secret = ""
@@ -111,4 +112,38 @@ def test_unknown_preset(tmp_path):
     path = tmp_path / "execute.toml"
     path.write_text(toml)
     with pytest.raises(ValueError, match="Unknown preset"):
+        load_config(str(path), load_dotenv=False)
+
+
+def test_legacy_config_infers_deribit(config_dir):
+    cfg = load_config(str(config_dir / "execute.toml"), load_dotenv=False)
+    assert cfg.account.exchange == "deribit"
+
+
+def test_coincall_config_with_account_name(coincall_config_dir):
+    cfg = load_config(
+        str(coincall_config_dir / "execute.toml"),
+        load_dotenv=False,
+    )
+    assert cfg.account.exchange == "coincall"
+    assert cfg.account.api_key == "cc-key"
+    assert cfg.account.api_secret == "cc-secret"
+
+
+def test_coincall_requires_api_credentials(tmp_path):
+    toml = textwrap.dedent(
+        """
+        [account]
+        exchange = "coincall"
+        environment = "production"
+        api_key = ""
+        api_secret = ""
+
+        [execution]
+        preset = "fast"
+        """
+    )
+    path = tmp_path / "execute.toml"
+    path.write_text(toml)
+    with pytest.raises(ValueError, match="api_key"):
         load_config(str(path), load_dotenv=False)

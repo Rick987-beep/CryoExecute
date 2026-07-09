@@ -1,0 +1,15 @@
+# Same as execute.example.toml — coincall-main production account.
+# Prefer: cp execute.example.toml execute.toml
+
+[account]
+name = "coincall-main"
+exchange = "coincall"
+environment = "production"
+api_key = "${COINCALL_API_KEY_PROD}"
+api_secret = "${COINCALL_API_SECRET_PROD}"
+
+[execution]
+preset = "fast"
+
+[logging]
+level = "INFO"

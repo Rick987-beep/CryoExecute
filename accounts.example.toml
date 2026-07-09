@@ -1,0 +1,24 @@
+# ===========================================================================
+# CryoExecute — Named Accounts (EXAMPLE — copy to accounts.toml)
+#
+# Maps friendly account names to env-var names holding API credentials.
+# No secrets here — just pointers. Optional for Deribit-only users.
+# ===========================================================================
+
+[coincall-main]
+exchange = "coincall"
+environment = "production"
+api_key_env = "COINCALL_API_KEY_PROD"
+api_secret_env = "COINCALL_API_SECRET_PROD"
+
+[coincall-sub]
+exchange = "coincall"
+environment = "production"
+api_key_env = "COINCALL_API_KEY_PRODSUB"
+api_secret_env = "COINCALL_API_SECRET_PRODSUB"
+
+[coincall-test]
+exchange = "coincall"
+environment = "testnet"
+api_key_env = "COINCALL_API_KEY_TEST"
+api_secret_env = "COINCALL_API_SECRET_TEST"

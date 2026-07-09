@@ -1,10 +1,15 @@
 """
 TOML configuration loader for cryoexecute.
 
-All runtime settings — Deribit account, execution phases, polling — live in
+All runtime settings — exchange account, execution phases, polling — live in
 a single ``execute.toml`` file.  Secrets may use ``${ENV_VAR}`` placeholders
 resolved from the process environment (optionally seeded from a ``.env`` file
 in the same directory as the config).
+
+Since 0.2.0: ``account.exchange`` defaults to coincall (production).
+Legacy Deribit configs with ``client_id`` / ``client_secret`` and no
+``exchange`` field are still inferred as deribit. Optional ``account.name``
+resolves credentials via ``accounts.toml``.
 """
 
 from __future__ import annotations
@@ -29,16 +34,24 @@ logger = logging.getLogger(__name__)
 _ENV_PATTERN = re.compile(r"\$\{([^}]+)\}")
 _MAX_PHASES = 3
 _ALLOWED_ENVIRONMENTS = {"testnet", "production"}
+_ALLOWED_EXCHANGES = {"deribit", "coincall"}
 _ALLOWED_PRICING = PhaseConfig._ALLOWED_PRICING
 
 
 @dataclass
 class AccountConfig:
-    """Deribit API credentials and venue."""
+    """Exchange API credentials and venue."""
 
-    environment: str = "testnet"
+    # Defaults match execute.example.toml (coincall production).
+    exchange: str = "coincall"
+    environment: str = "production"
+    name: Optional[str] = None
+    # Deribit OAuth
     client_id: str = ""
     client_secret: str = ""
+    # Coincall HMAC (since 0.2.0)
+    api_key: str = ""
+    api_secret: str = ""
     base_url: Optional[str] = None
 
 
@@ -71,7 +84,7 @@ class PhaseSpec:
 
 @dataclass
 class ExecuteConfig:
-    """Fully resolved configuration ready for DeribitExecutor."""
+    """Fully resolved configuration ready for executor construction."""
 
     account: AccountConfig
     execution: ExecutionSettings
@@ -125,7 +138,7 @@ def load_config(path: str, load_dotenv: bool = True) -> ExecuteConfig:
             before expanding ``${ENV_VAR}`` placeholders.
 
     Returns:
-        ExecuteConfig ready for DeribitExecutor.from_config().
+        ExecuteConfig ready for ``executor_from_config()``, ``CoincallExecutor``, or ``DeribitExecutor``.
     """
     config_path = Path(path).resolve()
     if not config_path.is_file():
@@ -151,7 +164,6 @@ def _load_dotenv_file(dotenv_path: Path) -> None:
         return
     except ImportError:
         pass
-    # Minimal fallback when python-dotenv is not installed
     for line in dotenv_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -182,15 +194,97 @@ def _expand_env_str(value: str) -> str:
     return _ENV_PATTERN.sub(repl, value)
 
 
+def _find_accounts_toml(config_path: Path) -> Optional[Path]:
+    """Locate accounts.toml next to execute.toml or in repo root."""
+    for candidate in (config_path.parent / "accounts.toml", config_path.parent.parent / "accounts.toml"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_named_account(name: str, config_path: Path) -> Dict[str, str]:
+    """Resolve account.name via accounts.toml registry."""
+    accounts_path = _find_accounts_toml(config_path)
+    if accounts_path is None:
+        raise ValueError(
+            f"account.name is '{name}' but accounts.toml was not found "
+            f"(looked next to {config_path})"
+        )
+    with open(accounts_path, "rb") as f:
+        registry = tomllib.load(f)
+    if name not in registry:
+        raise ValueError(
+            f"Unknown account name '{name}' in accounts.toml. "
+            f"Available: {sorted(registry)}"
+        )
+    entry = registry[name]
+    return {
+        "exchange": str(entry.get("exchange", "")).lower(),
+        "environment": str(entry.get("environment", "testnet")).lower(),
+        "api_key_env": str(entry.get("api_key_env", "")),
+        "api_secret_env": str(entry.get("api_secret_env", "")),
+        "client_id_env": str(entry.get("client_id_env", entry.get("api_key_env", ""))),
+        "client_secret_env": str(
+            entry.get("client_secret_env", entry.get("api_secret_env", ""))
+        ),
+    }
+
+
 def _parse_config(raw: Dict[str, Any], config_path: Path) -> ExecuteConfig:
     account_raw = raw.get("account", {})
     exec_raw = raw.get("execution", {})
     log_raw = raw.get("logging", {})
 
+    account_name = account_raw.get("name") or None
+
+    client_id = str(account_raw.get("client_id", "")).strip()
+    client_secret = str(account_raw.get("client_secret", "")).strip()
+    api_key = str(account_raw.get("api_key", "")).strip()
+    api_secret = str(account_raw.get("api_secret", "")).strip()
+
+    # Exchange: explicit > legacy Deribit credentials > coincall default.
+    if account_raw.get("exchange"):
+        exchange = str(account_raw.get("exchange")).lower()
+    elif client_id or client_secret:
+        exchange = "deribit"
+    else:
+        exchange = "coincall"
+
+    if account_raw.get("environment"):
+        environment = str(account_raw.get("environment")).lower()
+    elif exchange == "coincall":
+        environment = "production"
+    else:
+        environment = "testnet"
+
+    if account_name:
+        named = _load_named_account(str(account_name), config_path)
+        if not account_raw.get("exchange"):
+            exchange = named["exchange"] or exchange
+        if not account_raw.get("environment"):
+            environment = named["environment"] or environment
+        if named.get("exchange") and named["exchange"] != exchange:
+            raise ValueError(
+                f"account.name '{account_name}' is exchange '{named['exchange']}' "
+                f"but account.exchange is '{exchange}'"
+            )
+        if not api_key and named.get("api_key_env"):
+            api_key = os.environ.get(named["api_key_env"], "").strip()
+        if not api_secret and named.get("api_secret_env"):
+            api_secret = os.environ.get(named["api_secret_env"], "").strip()
+        if not client_id and named.get("client_id_env"):
+            client_id = os.environ.get(named["client_id_env"], "").strip()
+        if not client_secret and named.get("client_secret_env"):
+            client_secret = os.environ.get(named["client_secret_env"], "").strip()
+
     account = AccountConfig(
-        environment=str(account_raw.get("environment", "testnet")).lower(),
-        client_id=str(account_raw.get("client_id", "")).strip(),
-        client_secret=str(account_raw.get("client_secret", "")).strip(),
+        exchange=exchange,
+        environment=environment,
+        name=str(account_name) if account_name else None,
+        client_id=client_id,
+        client_secret=client_secret,
+        api_key=api_key,
+        api_secret=api_secret,
         base_url=account_raw.get("base_url") or None,
     )
 
@@ -255,16 +349,29 @@ def _spec_to_phase_config(spec: PhaseSpec) -> PhaseConfig:
 
 
 def _validate(cfg: ExecuteConfig) -> None:
+    if cfg.account.exchange not in _ALLOWED_EXCHANGES:
+        raise ValueError(
+            f"account.exchange must be one of {sorted(_ALLOWED_EXCHANGES)}, "
+            f"got '{cfg.account.exchange}'"
+        )
     if cfg.account.environment not in _ALLOWED_ENVIRONMENTS:
         raise ValueError(
             f"account.environment must be one of {sorted(_ALLOWED_ENVIRONMENTS)}, "
             f"got '{cfg.account.environment}'"
         )
-    if not cfg.account.client_id or not cfg.account.client_secret:
-        raise ValueError(
-            "account.client_id and account.client_secret are required "
-            "(set directly or via ${ENV_VAR} placeholders)"
-        )
+
+    if cfg.account.exchange == "deribit":
+        if not cfg.account.client_id or not cfg.account.client_secret:
+            raise ValueError(
+                "account.client_id and account.client_secret are required for Deribit "
+                "(set directly or via ${ENV_VAR} placeholders)"
+            )
+    elif cfg.account.exchange == "coincall":
+        if not cfg.account.api_key or not cfg.account.api_secret:
+            raise ValueError(
+                "account.api_key and account.api_secret are required for Coincall "
+                "(set directly, via ${ENV_VAR}, or account.name + accounts.toml)"
+            )
 
     if cfg.execution.preset:
         if cfg.execution.preset not in PRESETS:

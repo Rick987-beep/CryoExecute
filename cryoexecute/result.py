@@ -1,4 +1,4 @@
-"""Public result type returned by DeribitExecutor.buy() / .sell()."""
+"""Public result type returned by DeribitExecutor / CoincallExecutor buy() / sell()."""
 
 from __future__ import annotations
 
@@ -9,9 +9,10 @@ from typing import Optional
 @dataclass
 class ExecutionResult:
     """
-    Outcome of a single-leg Deribit option execution.
+    Outcome of a single-leg option execution.
 
-    All prices and fees are in BTC (Deribit native denomination for options).
+    Deribit fills populate ``avg_price_btc`` (backward compatible since 0.1.0).
+    Since 0.2.0, use ``avg_price`` + ``price_currency`` for exchange-agnostic code.
     """
 
     status: str              # "filled" | "failed" | "partial" | "refused"
@@ -25,6 +26,11 @@ class ExecutionResult:
     phases_total: int
     elapsed_sec: float
     error: Optional[str] = None
+    # Since 0.2.0 — native exchange denomination
+    avg_price: Optional[float] = None
+    price_currency: str = "BTC"
+    fee: Optional[float] = None
+    fee_currency: Optional[str] = None
 
     @property
     def success(self) -> bool:

@@ -6,6 +6,7 @@ Example::
 
     cryoexecute --config execute.toml buy BTC-28MAR26-100000-C 0.5
     cryoexecute --config execute.toml sell BTC-28MAR26-100000-C 0.5 --reduce-only
+    cryoexecute --config execute.coincall-main.toml buy BTCUSD-28MAR26-100000-C 0.01
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import sys
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Execute a single-leg Deribit option buy or sell",
+        description="Execute a single-leg option buy or sell (Deribit or Coincall)",
     )
     parser.add_argument(
         "--config", "-c",
@@ -32,12 +33,12 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     buy_p = sub.add_parser("buy", help="Buy contracts")
-    buy_p.add_argument("symbol", help="Deribit instrument name")
-    buy_p.add_argument("qty", type=float, help="Contract quantity (min 0.1)")
+    buy_p.add_argument("symbol", help="Option instrument name")
+    buy_p.add_argument("qty", type=float, help="Contract quantity")
 
     sell_p = sub.add_parser("sell", help="Sell contracts")
-    sell_p.add_argument("symbol", help="Deribit instrument name")
-    sell_p.add_argument("qty", type=float, help="Contract quantity (min 0.1)")
+    sell_p.add_argument("symbol", help="Option instrument name")
+    sell_p.add_argument("qty", type=float, help="Contract quantity")
     sell_p.add_argument(
         "--reduce-only",
         action="store_true",
@@ -46,12 +47,10 @@ def main(argv=None) -> int:
 
     args = parser.parse_args(argv)
 
-    from cryoexecute import DeribitExecutor
+    from cryoexecute import executor_from_config, load_config
 
-    ex = DeribitExecutor.from_config_file(
-        args.config,
-        load_dotenv=not args.no_dotenv,
-    )
+    cfg = load_config(args.config, load_dotenv=not args.no_dotenv)
+    ex = executor_from_config(cfg)
 
     if args.command == "buy":
         result = ex.buy(args.symbol, args.qty)
@@ -70,6 +69,10 @@ def main(argv=None) -> int:
         "filled_qty": result.filled_qty,
         "avg_price_btc": result.avg_price_btc,
         "fee_btc": result.fee_btc,
+        "avg_price": result.avg_price,
+        "price_currency": result.price_currency,
+        "fee": result.fee,
+        "fee_currency": result.fee_currency,
         "order_id": result.order_id,
         "elapsed_sec": round(result.elapsed_sec, 2),
         "error": result.error,

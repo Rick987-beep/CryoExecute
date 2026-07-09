@@ -1,4 +1,4 @@
-# CryoExecute — standalone Deribit execution package
+# CryoExecute — standalone option execution package
 
 # Local secrets (copy from .env.example)
 .env
@@ -13,6 +13,7 @@ dist/
 build/
 .pytest_cache/
 
-# Runtime logs written by OrderManager
+accounts.toml
+
 cryoexecute/logs/
 logs/

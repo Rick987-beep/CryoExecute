@@ -1,50 +1,54 @@
-# execute.toml — cryoexecute configuration (Deribit, single-leg)
+# execute.toml — cryoexecute configuration
 #
-# Copy to execute.toml and adjust.  Use ${ENV_VAR} for secrets.
-# See README.md for full documentation.
+# Setup:
+#   cp execute.example.toml execute.toml
+#   cp .env.example .env
+#   Paste your Coincall production API key + secret into .env
+#
+# Symbols: BTCUSD-28MAR26-100000-C  (USD premiums, min qty 0.01)
 
 [account]
-environment   = "testnet"                        # "testnet" | "production"
-client_id     = "${DERIBIT_CLIENT_ID_TEST}"
-client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+exchange     = "coincall"
+environment  = "production"
+name         = "coincall-main"                   # optional — see accounts.toml
+api_key      = "${COINCALL_API_KEY_PROD}"
+api_secret   = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-poll_interval_sec  = 2.0                         # fill poll interval (seconds)
-cancel_on_timeout  = true                        # cancel resting orders on failure
-sell_reduce_only   = false                       # default for sell() — close long only
-
-# Option A: use a built-in preset (ignores [[phases]] below)
-# preset = "default"                             # default | fast | patient
+poll_interval_sec  = 2.0
+cancel_on_timeout  = true
+sell_reduce_only   = false
+preset = "fast"                                  # default | fast | patient
 
 [logging]
 level = "INFO"
 
-# Option B: custom phases (1–3 entries, executed in order)
+# ---------------------------------------------------------------------------
+# Deribit (set exchange = "deribit", environment = "testnet" or "production")
+# ---------------------------------------------------------------------------
+# [account]
+# exchange      = "deribit"
+# environment   = "testnet"
+# client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+# client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+# ---------------------------------------------------------------------------
+# Custom phases instead of preset (1–3 entries, buy and sell share [[phases]])
 # pricing: passive | fair | mid | aggressive | mark | top_of_book
-
-[[phases]]
-pricing = "passive"
-duration_sec = 60
-reprice_interval_sec = 10
-
-[[phases]]
-pricing = "fair"
-duration_sec = 60
-fair_aggression = 0.0
-reprice_interval_sec = 10
-
-[[phases]]
-pricing = "aggressive"
-duration_sec = 180
-buffer_pct = 2.0
-reprice_interval_sec = 15
-
-# Optional: different phases for buy vs sell (max 3 each)
-# [[buy_phases]]
+# ---------------------------------------------------------------------------
+# [[phases]]
 # pricing = "passive"
 # duration_sec = 60
+# reprice_interval_sec = 10
 #
-# [[sell_phases]]
-# pricing = "aggressive"
+# [[phases]]
+# pricing = "fair"
 # duration_sec = 60
+# fair_aggression = 0.0
+# reprice_interval_sec = 10
+#
+# [[phases]]
+# pricing = "aggressive"
+# duration_sec = 180
 # buffer_pct = 2.0
+# reprice_interval_sec = 15
