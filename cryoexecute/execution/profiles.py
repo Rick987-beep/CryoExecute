@@ -3,6 +3,9 @@ Execution phase profiles for limit-order fill management.
 
 Each profile is an ordered list of up to three phases.  FillManager walks
 through phases in order, repricing unfilled orders until filled or exhausted.
+
+Phases are the core execution model: callers should expect multi-minute
+blocking and passive-first pricing unless configured otherwise (see presets).
 """
 
 from __future__ import annotations

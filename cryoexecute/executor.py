@@ -5,8 +5,14 @@ Wire-up::
 
     execute.toml  →  load_config()  →  DeribitExecutor | CoincallExecutor  →  buy() / sell()
 
-Shared execution logic (FillManager poll loop) lives in module-level helpers so
-both exchange-specific executor classes stay thin.
+Each ``buy()`` / ``sell()`` runs the phased FillManager loop: 1–3 limit-order
+phases from config (see ``execution.preset`` or ``[[phases]]``).  Calls block
+for the sum of phase durations — typically ~7 minutes with the ``default``
+preset, not milliseconds.  Phase 1 is usually passive (join bid/ask, no spread
+cross) unless ``preset = "fast"``.
+
+Shared execution logic lives in module-level helpers so both exchange-specific
+executor classes stay thin.
 """
 
 from __future__ import annotations

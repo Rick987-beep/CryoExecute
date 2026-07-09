@@ -6,6 +6,19 @@
 #   Paste your Coincall production API key + secret into .env
 #
 # Symbols: BTCUSD-28MAR26-100000-C  (USD premiums, min qty 0.01)
+#
+# ---------------------------------------------------------------------------
+# EXECUTION PRESETS (core feature — read README "Core feature" section)
+#
+#   buy() / sell() BLOCK for the preset duration.  Orders are LIMIT orders
+#   walked through phases — NOT instant market orders at bid/ask.
+#
+#   default  — passive 2m → fair 2m → aggressive 3m  (~7 min)  RECOMMENDED
+#   patient  — passive 3m → fair 2m → aggressive 2m  (~7 min)  illiquid names
+#   fast     — aggressive 1m only                      (~1 min)  tests / urgent
+#
+# Phase 1 (passive): buy rests at BID, sell rests at ASK — may not fill quickly.
+# ---------------------------------------------------------------------------
 
 [account]
 exchange     = "coincall"
@@ -18,7 +31,7 @@ api_secret   = "${COINCALL_API_SECRET_PROD}"
 poll_interval_sec  = 2.0
 cancel_on_timeout  = true
 sell_reduce_only   = false
-preset = "fast"                                  # default | fast | patient
+preset = "default"                               # default | fast | patient
 
 [logging]
 level = "INFO"
@@ -34,21 +47,21 @@ level = "INFO"
 
 # ---------------------------------------------------------------------------
 # Custom phases instead of preset (1–3 entries, buy and sell share [[phases]])
-# pricing: passive | fair | mid | aggressive | mark | top_of_book
+# Only used when preset is unset.  pricing: passive | fair | mid | aggressive
 # ---------------------------------------------------------------------------
 # [[phases]]
 # pricing = "passive"
-# duration_sec = 60
-# reprice_interval_sec = 10
+# duration_sec = 120
+# reprice_interval_sec = 60
 #
 # [[phases]]
 # pricing = "fair"
-# duration_sec = 60
+# duration_sec = 120
 # fair_aggression = 0.0
-# reprice_interval_sec = 10
+# reprice_interval_sec = 30
 #
 # [[phases]]
 # pricing = "aggressive"
 # duration_sec = 180
 # buffer_pct = 2.0
-# reprice_interval_sec = 15
+# reprice_interval_sec = 30

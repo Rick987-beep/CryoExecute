@@ -1,14 +1,20 @@
 """
 CryoExecute — Single-leg Deribit and Coincall option execution.
 
-Blocking buy/sell API with phased limit-order repricing.  All settings live
-in one ``execute.toml`` file (account, phases, polling).
+**Phased limit-order execution** is the core behaviour: ``buy()`` and ``sell()``
+block while FillManager walks 1–3 phases (passive → fair → aggressive with the
+``default`` preset in ``execute.toml``).  Orders are **not** market sweeps —
+phase 1 typically rests at the passive side of the book for minutes before
+escalating.
+
+Presets (``default``, ``fast``, ``patient``) are defined in ``cryoexecute.presets``.
+Set ``execution.preset`` in config; see README "Core feature" section.
 
 Quick start (Coincall — default in execute.example.toml)::
 
     from cryoexecute import executor_from_config, load_config
 
-    cfg = load_config("execute.toml")
+    cfg = load_config("execute.toml")   # preset = "default" → ~7 min blocking
     ex = executor_from_config(cfg)
     result = ex.buy("BTCUSD-10JUL26-63000-C", qty=0.01)
     print(result.status, result.avg_price, result.price_currency)

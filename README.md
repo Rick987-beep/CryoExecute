@@ -2,9 +2,11 @@
 
 Execute single Deribit or Coincall option trades with one command — no exchange API code, no manual repricing.
 
-You pick the contract and quantity. CryoExecute places limit orders, watches the book, reprices when the market moves, and returns a structured result when the trade finishes (or fails).
+You pick the contract and quantity. CryoExecute places **limit orders** and walks them through **1–3 execution phases** (passive → fair → aggressive by default), repricing as the book moves, until the trade fills or all phases expire. A `buy()` or `sell()` call **blocks for minutes**, not milliseconds — that deliberate pacing is the core feature.
 
 **Version 0.2.0** adds Coincall (USD-denominated) as the default exchange. Deribit remains fully supported.
+
+> **Important:** CryoExecute is **not** a market-order wrapper. With the recommended `default` preset, your first phase posts at the **passive** side of the book (join the bid when buying) and waits up to two minutes before escalating. Do not expect an immediate fill at bid or ask unless you choose the `fast` preset (single aggressive phase, ~1 minute).
 
 ---
 
@@ -23,39 +25,84 @@ See [CHANGELOG.md](CHANGELOG.md).
 ## Table of contents
 
 1. [What this is (and is not)](#what-this-is-and-is-not)
-2. [Prerequisites](#prerequisites)
-3. [Installation](#installation)
-4. [Your first trade](#your-first-trade)
-5. [Deribit instrument names](#deribit-instrument-names)
-6. [Buy, sell, and reduce-only](#buy-sell-and-reduce-only)
-7. [Configuration](#configuration)
-8. [How execution works](#how-execution-works)
-9. [Execution phases](#execution-phases)
-10. [Pricing modes](#pricing-modes)
-11. [Requoting (repricing)](#requoting-repricing)
-12. [Built-in presets](#built-in-presets)
-13. [Python API](#python-api)
-14. [Command-line interface](#command-line-interface)
-15. [Results and status codes](#results-and-status-codes)
-16. [Errors and exceptions](#errors-and-exceptions)
-17. [Examples](#examples)
-18. [Logs and troubleshooting](#logs-and-troubleshooting)
-19. [Limitations](#limitations)
+2. [Core feature: phased execution and presets](#core-feature-phased-execution-and-presets)
+3. [Prerequisites](#prerequisites)
+4. [Installation](#installation)
+5. [Your first trade](#your-first-trade)
+6. [Coincall instrument names](#coincall-instrument-names)
+7. [Deribit instrument names](#deribit-instrument-names)
+8. [Buy, sell, and reduce-only](#buy-sell-and-reduce-only)
+9. [Configuration](#configuration)
+10. [How execution works](#how-execution-works)
+11. [Execution phases](#execution-phases)
+12. [Pricing modes](#pricing-modes)
+13. [Requoting (repricing)](#requoting-repricing)
+14. [Built-in presets](#built-in-presets)
+15. [Python API](#python-api)
+16. [Command-line interface](#command-line-interface)
+17. [Results and status codes](#results-and-status-codes)
+18. [Errors and exceptions](#errors-and-exceptions)
+19. [Examples](#examples)
+20. [Logs and troubleshooting](#logs-and-troubleshooting)
+21. [Limitations](#limitations)
 
 ---
 
 ## What this is (and is not)
 
-**CryoExecute is an execution layer.** It connects to Deribit or Coincall, places limit orders for one option at a time, manages fills, and reports back.
+**CryoExecute is an execution layer.** It connects to Deribit or Coincall, places limit orders for one option at a time, manages fills through **timed execution phases**, and reports back.
 
 | It does | It does not |
 |---------|-------------|
 | Buy or sell one option contract by symbol | Pick strikes or expiries for you |
+| Walk through 1–3 **phased** limit orders (passive → fair → aggressive) | Fire instant market orders at bid/ask |
 | Reprice unfilled orders as the book moves | Run a trading strategy or signals |
-| Walk through 1–3 configurable execution phases | Handle multi-leg spreads atomically |
+| Block until fill or phase timeout (~1–7 min depending on preset) | Handle multi-leg spreads atomically |
 | Work on Deribit testnet/production and Coincall production | RFQ / block trades |
 
-All runtime settings — API credentials, execution timing, phase behaviour — live in a **single file**: `execute.toml`.
+All runtime settings — API credentials, **preset or custom phases**, polling — live in a **single file**: `execute.toml`.
+
+---
+
+## Core feature: phased execution and presets
+
+**Phased limit-order execution** is what CryoExecute does. Every `buy()` and `sell()` runs an ordered sequence of phases defined in `execute.toml`. Each phase posts a **limit** price (never a market order), waits for fills, reprices on a timer, then escalates to a more aggressive pricing mode if quantity remains.
+
+### Built-in presets (recommended)
+
+Set one line under `[execution]` — no need to hand-write phases unless you have special requirements:
+
+```toml
+[execution]
+preset = "default"    # recommended for normal trading
+```
+
+| Preset | Phase sequence | Wall-clock (approx.) | When to use |
+|--------|----------------|----------------------|-------------|
+| **`default`** | passive 2m → fair 2m → aggressive 3m | **~7 min** | Normal trading; balance price vs fill certainty |
+| **`patient`** | passive 3m → fair 2m → aggressive 2m | **~7 min** | Illiquid strikes; more time at passive |
+| **`fast`** | aggressive 1m only | **~1 min** | Smoke tests, urgent exits, very liquid names |
+
+Preset definitions live in `cryoexecute/presets.py`. When `preset` is set, any `[[phases]]` blocks in the file are **ignored**.
+
+### What to expect on the first phase
+
+With **`default`** or **`patient`**, phase 1 is **`passive`**:
+
+- **Buy:** limit at the **bid** (you join buyers — you do **not** lift the ask).
+- **Sell:** limit at the **ask** (you join sellers — you do **not** hit the bid).
+
+The order may sit unfilled for the full phase duration (2–3 minutes). That is intentional. Only when the phase timer expires does CryoExecute advance to `fair`, then `aggressive` (crossing the spread with a small buffer). **`fast`** skips straight to aggressive — use it only when you accept paying the spread sooner.
+
+### Blocking behaviour
+
+`buy()` and `sell()` are **synchronous and blocking**. Your script or CLI process waits until:
+
+1. The order fully fills, or
+2. All configured phases exhaust their time budgets (returns `failed` or `partial`), or
+3. An unrecoverable error occurs.
+
+Plan timeouts, UI feedback, and test harnesses around these durations. Integration tests use `preset = "fast"` (~60 s); production workflows should normally use `default` or `patient`.
 
 ---
 
@@ -69,7 +116,7 @@ All runtime settings — API credentials, execution timing, phase behaviour — 
 4. **The instrument symbol** for the option you want to trade
 5. **Sufficient margin** on the account for the order
 
-For Coincall, start with small size (`0.01` contracts minimum) until you are comfortable with symbols and phase timing.
+For Coincall, start with small size (`0.01` contracts minimum) until you are comfortable with symbols and **phase timing** (a `default` trade can take ~7 minutes).
 
 ---
 
@@ -125,8 +172,10 @@ api_key      = "${COINCALL_API_KEY_PROD}"
 api_secret   = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-preset = "fast"
+preset = "default"    # passive → fair → aggressive (~7 min); see "Core feature" above
 ```
+
+Use `preset = "fast"` only for quick smoke tests (~1 min, crosses spread immediately).
 
 ### 2. Find an instrument name
 
@@ -159,7 +208,15 @@ else:
 cryoexecute --config execute.toml buy BTCUSD-10JUL26-63000-C 0.01
 ```
 
-The call **blocks** until the order fills, all phases expire, or an unrecoverable error occurs. Typical duration depends on your phases (e.g. `fast` ≈ 60 seconds, `default` ≈ 7 minutes).
+The call **blocks** until the order fills, all phases expire, or an unrecoverable error occurs. Duration is driven by your **preset** (not instant):
+
+| Preset | Typical wall-clock |
+|--------|-------------------|
+| `default` | ~7 minutes (passive first — may not fill for 2+ min) |
+| `patient` | ~7 minutes (longer passive window) |
+| `fast` | ~1 minute (aggressive only) |
+
+If the call returns quickly with `failed` and zero fill, check the symbol and book — not the preset timing.
 
 ---
 
@@ -259,7 +316,7 @@ api_secret   = "${COINCALL_API_SECRET_PROD}"
 poll_interval_sec  = 2.0
 cancel_on_timeout  = true
 sell_reduce_only   = false
-preset = "fast"                              # OR use [[phases]] below
+preset = "default"                           # recommended; see "Core feature" section
 
 [logging]
 level = "INFO"
@@ -302,7 +359,7 @@ reprice_interval_sec = 30
 | Section | Purpose |
 |---------|---------|
 | `[account]` | Exchange (`coincall` default, or `deribit`), environment, credentials |
-| `[execution]` | Polling, cleanup, sell default, optional `preset` |
+| `[execution]` | Polling, cleanup, sell default, **`preset`** (`default` \| `fast` \| `patient`) |
 | `[logging]` | Log verbosity |
 | `[[phases]]` | Shared phases for buy and sell (1–3 entries) |
 | `[[buy_phases]]` | Optional buy-only phases (overrides `[[phases]]` for buys) |
@@ -310,8 +367,10 @@ reprice_interval_sec = 30
 
 **Rules:**
 
+- Prefer **`execution.preset`** for standard behaviour (`default`, `fast`, `patient`). Custom `[[phases]]` only when you need non-standard timing.
 - Use **`execution.preset`** *or* **`[[phases]]`**, not both (preset wins if both are set).
 - Maximum **3 phases** per side.
+- **`buy()` / `sell()` block** for the sum of phase durations (~7 min for `default`, ~1 min for `fast`).
 - Production Coincall: `environment = "production"` and `COINCALL_API_KEY_PROD` / `COINCALL_API_SECRET_PROD` in `.env`.
 - Production Deribit: `exchange = "deribit"`, `environment = "production"`, and `${DERIBIT_CLIENT_ID_PROD}` / `${DERIBIT_CLIENT_SECRET_PROD}` in `.env`.
 
@@ -372,21 +431,21 @@ You write one line of code; the package handles order placement, fill tracking, 
 
 ## Execution phases
 
-An **execution phase** is a time window with a **pricing strategy**. Phases run **in order**. The idea: try to get a good price first; escalate aggression if the market does not fill you.
+An **execution phase** is a timed window with a **pricing strategy**. Phases run **in order** — CryoExecute does not skip ahead unless you configure a single-phase preset like `fast`.
 
-**Example — three phases (the `default` preset):**
+**The `default` preset (recommended):**
 
-| Phase | Duration | Behaviour |
-|-------|----------|-----------|
-| 1 — Passive | 2 min | Post at the best passive price (join the bid when buying, join the ask when selling). Wait for someone to trade with you. |
-| 2 — Fair | 2 min | Move toward fair value / mid. More likely to fill, slightly worse price. |
-| 3 — Aggressive | 3 min | Cross the spread with a small buffer. Prioritise fill over price. |
+| Phase | Duration | Buy behaviour | Fill expectation |
+|-------|----------|---------------|------------------|
+| 1 — Passive | 2 min | Limit at **bid** (join buyers) | Often **no fill** — waits for a seller to hit you |
+| 2 — Fair | 2 min | Slide from fair toward ask | More likely to fill; modestly worse price |
+| 3 — Aggressive | 3 min | Ask × (1 + 2% buffer) | Prioritises fill; crosses the spread |
 
-Total wall-clock time ≈ **sum of phase durations** plus a short grace period (~15 s) for exchange reporting lag.
+Total wall-clock ≈ **sum of phase durations** plus a short grace period (~15 s) for exchange reporting lag.
 
-**Why phases matter:** A single market order would fill instantly but often at a bad price. A single passive limit might never fill. Phases balance **price quality** and ** certainty of execution**.
+**Why phases matter:** A market order fills instantly at a poor price. A passive limit alone might never fill. Phases deliberately trade off **price quality** and **certainty of execution** over several minutes. This is the product — not a bug or network delay.
 
-Configure phases in TOML:
+Configure custom phases in TOML (1–3 entries) when presets are not enough:
 
 ```toml
 [[phases]]
@@ -400,7 +459,7 @@ duration_sec = 60
 buffer_pct = 2.0
 ```
 
-Or pick a preset (see [Built-in presets](#built-in-presets)).
+Or pick a [built-in preset](#built-in-presets) — **preferred for most users**.
 
 ---
 
@@ -447,7 +506,7 @@ You do not call requote yourself. Tune behaviour with `reprice_interval_sec` (ho
 
 ## Built-in presets
 
-Presets are ready-made phase sequences. Set in config:
+Presets are **standardized phase sequences** — the primary way to configure execution. They are defined in `cryoexecute/presets.py` and referenced from `execute.toml`:
 
 ```toml
 [execution]
@@ -455,12 +514,18 @@ preset = "default"
 ```
 
 | Preset | Phases | Total time (approx.) | Best for |
-|--------|--------|------------------------|----------|
-| `default` | passive 2m → fair 2m → aggressive 3m | ~7 min | General use; balance price and fill rate |
-| `fast` | aggressive 1m | ~1 min | Tests, urgent fills, liquid contracts |
-| `patient` | passive 3m → fair 2m → aggressive 2m | ~7 min | Illiquid options; more time at passive |
+|--------|--------|----------------------|----------|
+| **`default`** | passive 2m → fair 2m → aggressive 3m | **~7 min** | Normal trading; starts passive, escalates only if needed |
+| **`patient`** | passive 3m → fair (0.5 aggression) 2m → aggressive 2m | **~7 min** | Illiquid options; extended passive window |
+| **`fast`** | aggressive 1m only | **~1 min** | Integration tests, urgent fills, liquid contracts — **not** the default trading pattern |
 
-When `preset` is set, any `[[phases]]` in the file are **ignored**.
+**Choosing a preset:**
+
+- **Opening or closing a position in production** → `default` or `patient`
+- **Live test / CI / “does auth work?”** → `fast` (see `tests/live/`)
+- **Caller expects immediate fill** → wrong tool unless you use `fast`; even then expect ~60 s of repricing, not a market sweep
+
+When `preset` is set, any `[[phases]]` in the file are **ignored**. To use custom phases, remove or comment out `preset`.
 
 ---
 
@@ -743,8 +808,9 @@ cryoexecute/logs/
 | Symptom | Check |
 |---------|-------|
 | `ValueError: client_id` | `.env` loaded? Variables match `${...}` in TOML? |
+| Order open for minutes, no fill yet | **Expected** with `default`/`patient` phase 1 (passive). Wait for phase escalation or use `fast` |
 | `refused` immediately | Symbol typo? Market open? Any bid/ask on the book? |
-| `failed` after long wait | Phases too passive; try `fast` or lower `duration_sec` on early phases |
+| `failed` after long wait | Phases too passive for this contract; try `fast` or shorter `duration_sec` on early phases |
 | `partial` fill | Normal in thin markets; reduce size or use more aggressive final phase |
 | `Invalid params` from exchange | Coincall: qty below 0.01; Deribit: qty below 0.1 or not a 0.1 increment |
 | Auth errors | Wrong environment (testnet key on production or vice versa) |
@@ -763,8 +829,8 @@ Always verify `environment` and `exchange` match the API keys in `.env`.
 ## Limitations
 
 - **Single leg only** — one symbol per `buy()` / `sell()` call.
-- **Limit orders** — no pure market-order mode; use an `aggressive` phase instead.
-- **Blocking calls** — `buy()` / `sell()` wait until done; not async.
+- **Limit orders only** — no market-order mode; aggression comes from phase pricing (`aggressive` crosses spread after passive/fair phases).
+- **Phased, blocking calls** — `buy()` / `sell()` wait through all phases (typically **~7 min** with `default`, **~1 min** with `fast`); not async, not instant.
 - **No RFQ / block trades** — limit-order execution only.
 - **No position discovery** — you must track what you hold; the library does not choose symbols or sizes.
 - **Coincall fees** — not reported in `ExecutionResult` today.

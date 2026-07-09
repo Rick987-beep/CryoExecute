@@ -2,6 +2,10 @@
 """
 CLI entry point: cryoexecute --config execute.toml buy SYMBOL QTY
 
+Runs phased limit-order execution (see ``execution.preset`` in config).
+``buy`` / ``sell`` block for minutes — typically ~7 min with ``default``,
+~1 min with ``fast``.  Not instant market orders.
+
 Example::
 
     cryoexecute --config execute.toml buy BTC-28MAR26-100000-C 0.5
@@ -18,7 +22,10 @@ import sys
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Execute a single-leg option buy or sell (Deribit or Coincall)",
+        description=(
+            "Phased limit-order buy/sell for one option (Deribit or Coincall). "
+            "Blocks for preset duration (~7 min default, ~1 min fast)."
+        ),
     )
     parser.add_argument(
         "--config", "-c",

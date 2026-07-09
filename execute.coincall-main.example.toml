@@ -9,7 +9,8 @@ api_key = "${COINCALL_API_KEY_PROD}"
 api_secret = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-preset = "fast"
+# default = passive → fair → aggressive (~7 min).  Use fast only for smoke tests.
+preset = "default"
 
 [logging]
 level = "INFO"
