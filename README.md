@@ -1,14 +1,23 @@
 # CryoExecute
 
-Execute single Deribit or Coincall option trades with one command — no exchange API code, no manual repricing.
+Execute single-leg Deribit or Coincall trades — **options, perpetuals, and (Deribit) dated futures** — with one command. No exchange API code, no manual repricing.
 
-You pick the contract and quantity. CryoExecute places **limit orders** and walks them through **1–3 execution phases** (passive → fair → aggressive by default), repricing as the book moves, until the trade fills or all phases expire. A `buy()` or `sell()` call **blocks for minutes**, not milliseconds — that deliberate pacing is the core feature.
+You pick the contract and quantity. For **options**, CryoExecute places **limit orders** and walks them through **1–3 execution phases** (passive → fair → aggressive), repricing as the book moves. For **perpetuals / futures**, use separate faster schedules (`perp_default`, `perp_fast`) or `market` for an immediate fill. A `buy()` / `sell()` / `close()` call **blocks** until filled or phases expire.
 
-**Version 0.2.0** adds Coincall (USD-denominated) as the default exchange. Deribit remains fully supported.
+**Version 0.3.0** adds perpetuals and futures alongside options. Coincall remains the default exchange in `execute.example.toml`; Deribit is fully supported (including testnet perps).
 
-> **Important:** CryoExecute is **not** a market-order wrapper. With the recommended `default` preset, your first phase posts at the **passive** side of the book (join the bid when buying) and waits up to two minutes before escalating. Do not expect an immediate fill at bid or ask unless you choose the `fast` preset (single aggressive phase, ~1 minute).
+> **Important — two product families, two schedules.** Options use `default` / `fast` / `patient` (~7 min / ~1 min). Perps and dated futures use `perp_default` / `perp_fast` / `market` (~3 min / ~1 min / ~30 s). Do not reuse option presets when you want the faster derivative timing. With limit presets, phase 1 is usually **passive** (join the bid when buying) — not an instant fill at the ask.
 
 ---
+
+## Upgrading from 0.2.x
+
+- Option `default` / `fast` / `patient` schedules are **unchanged**.
+- For perps/futures, set `preset = "perp_default"`, `"perp_fast"`, or `"market"` (refused on option symbols).
+- Public `qty` for derivatives is always in **base coin** (e.g. `0.1` = 0.1 BTC). Deribit inverse perps convert to USD notional internally.
+- New helpers: `ex.close(symbol)`, `ex.get_positions()`, `ex.get_position(symbol)` (Deribit).
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Upgrading from 0.1.x
 
@@ -16,9 +25,7 @@ You pick the contract and quantity. CryoExecute places **limit orders** and walk
 
 If you copy the new `execute.example.toml`, set `exchange = "deribit"` and use Deribit credentials, or keep your old file.
 
-**New defaults** in `execute.example.toml`: Coincall production (`exchange = "coincall"`). Paste API keys into `.env` only.
-
-See [CHANGELOG.md](CHANGELOG.md).
+**Defaults** in `execute.example.toml`: Coincall production (`exchange = "coincall"`). Paste API keys into `.env` only.
 
 ---
 
@@ -31,34 +38,36 @@ See [CHANGELOG.md](CHANGELOG.md).
 5. [Your first trade](#your-first-trade)
 6. [Coincall instrument names](#coincall-instrument-names)
 7. [Deribit instrument names](#deribit-instrument-names)
-8. [Buy, sell, and reduce-only](#buy-sell-and-reduce-only)
-9. [Configuration](#configuration)
-10. [How execution works](#how-execution-works)
-11. [Execution phases](#execution-phases)
-12. [Pricing modes](#pricing-modes)
-13. [Requoting (repricing)](#requoting-repricing)
-14. [Built-in presets](#built-in-presets)
-15. [Python API](#python-api)
-16. [Command-line interface](#command-line-interface)
-17. [Results and status codes](#results-and-status-codes)
-18. [Errors and exceptions](#errors-and-exceptions)
-19. [Examples](#examples)
-20. [Logs and troubleshooting](#logs-and-troubleshooting)
-21. [Limitations](#limitations)
+8. [Perpetuals and futures](#perpetuals-and-futures)
+9. [Buy, sell, close, and reduce-only](#buy-sell-close-and-reduce-only)
+10. [Configuration](#configuration)
+11. [How execution works](#how-execution-works)
+12. [Execution phases](#execution-phases)
+13. [Pricing modes](#pricing-modes)
+14. [Requoting (repricing)](#requoting-repricing)
+15. [Built-in presets](#built-in-presets)
+16. [Python API](#python-api)
+17. [Command-line interface](#command-line-interface)
+18. [Results and status codes](#results-and-status-codes)
+19. [Errors and exceptions](#errors-and-exceptions)
+20. [Examples](#examples)
+21. [Logs and troubleshooting](#logs-and-troubleshooting)
+22. [Limitations](#limitations)
 
 ---
 
 ## What this is (and is not)
 
-**CryoExecute is an execution layer.** It connects to Deribit or Coincall, places limit orders for one option at a time, manages fills through **timed execution phases**, and reports back.
+**CryoExecute is an execution layer.** It connects to Deribit or Coincall, places orders for **one instrument at a time** (option, perpetual, or dated future), manages fills through timed phases (or a market order on derivatives), and reports back.
 
 | It does | It does not |
 |---------|-------------|
-| Buy or sell one option contract by symbol | Pick strikes or expiries for you |
-| Walk through 1–3 **phased** limit orders (passive → fair → aggressive) | Fire instant market orders at bid/ask |
-| Reprice unfilled orders as the book moves | Run a trading strategy or signals |
-| Block until fill or phase timeout (~1–7 min depending on preset) | Handle multi-leg spreads atomically |
-| Work on Deribit testnet/production and Coincall production | RFQ / block trades |
+| Buy or sell one option, perp, or (Deribit) dated future by symbol | Pick strikes or expiries for you |
+| Walk through 1–3 **phased** limit orders (passive → fair → aggressive) | Run a trading strategy or signals |
+| Market-order open/close for **perps/futures** via `preset = "market"` | Market orders for **options** |
+| Reprice unfilled limit orders as the book moves | Handle multi-leg spreads atomically |
+| Block until fill or phase timeout (~30 s–7 min depending on preset) | RFQ / block trades |
+| `close()` / `get_positions()` for inventory helpers | Full portfolio / risk management |
 
 All runtime settings — API credentials, **preset or custom phases**, polling — live in a **single file**: `execute.toml`.
 
@@ -66,43 +75,51 @@ All runtime settings — API credentials, **preset or custom phases**, polling �
 
 ## Core feature: phased execution and presets
 
-**Phased limit-order execution** is what CryoExecute does. Every `buy()` and `sell()` runs an ordered sequence of phases defined in `execute.toml`. Each phase posts a **limit** price (never a market order), waits for fills, reprices on a timer, then escalates to a more aggressive pricing mode if quantity remains.
+**Phased limit-order execution** is the core behaviour for options (and for derivative *limits*). Every `buy()` and `sell()` runs an ordered sequence of phases from `execute.toml`. Each limit phase posts a price from the live orderbook, waits for fills, reprices on a timer, then escalates if quantity remains.
+
+**Options and perps/futures use different named schedules** — same idea, different clocks and buffers.
 
 ### Built-in presets (recommended)
 
-Set one line under `[execution]` — no need to hand-write phases unless you have special requirements:
-
 ```toml
 [execution]
-preset = "default"    # recommended for normal trading
+preset = "default"         # options (~7 min)
+# preset = "perp_default"  # perps / futures limits (~3 min)
+# preset = "market"        # perps / futures market (~30 s)
 ```
 
-| Preset | Phase sequence | Wall-clock (approx.) | When to use |
-|--------|----------------|----------------------|-------------|
-| **`default`** | passive 2m → fair 2m → aggressive 3m | **~7 min** | Normal trading; balance price vs fill certainty |
-| **`patient`** | passive 3m → fair 2m → aggressive 2m | **~7 min** | Illiquid strikes; more time at passive |
-| **`fast`** | aggressive 1m only | **~1 min** | Smoke tests, urgent exits, very liquid names |
+#### Options
 
-Preset definitions live in `cryoexecute/presets.py`. When `preset` is set, any `[[phases]]` blocks in the file are **ignored**.
+| Preset | Phase sequence | ~Wall-clock | Notes |
+|--------|----------------|-------------|-------|
+| **`default`** | passive 2m → fair 2m → aggressive 3m | **~7 min** | 2% aggressive buffer; reprice 60s / 30s / 30s |
+| **`patient`** | passive 3m → fair 2m → aggressive 2m | **~7 min** | Illiquid strikes |
+| **`fast`** | aggressive 1m only | **~1 min** | 2% buffer; reprice every 15s |
+
+#### Perpetuals / dated futures
+
+| Preset | Phase sequence | ~Wall-clock | Notes |
+|--------|----------------|-------------|-------|
+| **`perp_default`** | passive 1m → fair 1m → aggressive 1m | **~3 min** | **0.5%** buffer; reprice every **10s** |
+| **`perp_fast`** | aggressive 1m only | **~1 min** | **0.5%** buffer; reprice every **10s** |
+| **`market`** | single market order | **~30 s** | No limit pricing; refused on options |
+
+Preset definitions: `cryoexecute/presets.py`. When `preset` is set, any `[[phases]]` blocks are **ignored**. Derivative-only presets (`perp_default`, `perp_fast`, `market`) raise if used on an option symbol.
 
 ### What to expect on the first phase
 
-With **`default`** or **`patient`**, phase 1 is **`passive`**:
+With **`default`**, **`patient`**, or **`perp_default`**, phase 1 is **`passive`**:
 
-- **Buy:** limit at the **bid** (you join buyers — you do **not** lift the ask).
-- **Sell:** limit at the **ask** (you join sellers — you do **not** hit the bid).
+- **Buy:** limit at the **bid** (join buyers — do **not** lift the ask).
+- **Sell:** limit at the **ask** (join sellers — do **not** hit the bid).
 
-The order may sit unfilled for the full phase duration (2–3 minutes). That is intentional. Only when the phase timer expires does CryoExecute advance to `fair`, then `aggressive` (crossing the spread with a small buffer). **`fast`** skips straight to aggressive — use it only when you accept paying the spread sooner.
+The order may sit unfilled for the full phase. That is intentional. Later phases escalate (`fair`, then `aggressive`). **`fast`** / **`perp_fast`** skip straight to aggressive. **`market`** fills immediately at the exchange market price (derivatives only).
 
 ### Blocking behaviour
 
-`buy()` and `sell()` are **synchronous and blocking**. Your script or CLI process waits until:
+`buy()`, `sell()`, and `close()` are **synchronous and blocking**. Your process waits until the order fully fills, all phases exhaust, or an unrecoverable error occurs.
 
-1. The order fully fills, or
-2. All configured phases exhaust their time budgets (returns `failed` or `partial`), or
-3. An unrecoverable error occurs.
-
-Plan timeouts, UI feedback, and test harnesses around these durations. Integration tests use `preset = "fast"` (~60 s); production workflows should normally use `default` or `patient`.
+Plan timeouts around preset duration: option `default` ~7 min, `perp_default` ~3 min, `market` ~30 s. Live option tests often use `fast`; perp roundtrips often use `market`.
 
 ---
 
@@ -113,10 +130,10 @@ Plan timeouts, UI feedback, and test harnesses around these durations. Integrati
    - **Coincall** (default): production keys at [coincall.com](https://www.coincall.com)
    - **Deribit**: [testnet](https://test.deribit.com) for paper trading or [production](https://www.deribit.com) for live
 3. **API credentials** in `.env` (see [Installation](#installation))
-4. **The instrument symbol** for the option you want to trade
+4. **The instrument symbol** you want to trade (option, perp, or dated future)
 5. **Sufficient margin** on the account for the order
 
-For Coincall, start with small size (`0.01` contracts minimum) until you are comfortable with symbols and **phase timing** (a `default` trade can take ~7 minutes).
+Start small until you are comfortable with symbols and **phase timing** (option `default` ~7 min; `perp_default` ~3 min; `market` ~30 s).
 
 ---
 
@@ -172,10 +189,10 @@ api_key      = "${COINCALL_API_KEY_PROD}"
 api_secret   = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-preset = "default"    # passive → fair → aggressive (~7 min); see "Core feature" above
+preset = "default"    # options: passive → fair → aggressive (~7 min); perps: use perp_default / market
 ```
 
-Use `preset = "fast"` only for quick smoke tests (~1 min, crosses spread immediately).
+Use `preset = "fast"` only for quick **option** smoke tests (~1 min). For perps, prefer `perp_fast` or `market`.
 
 ### 2. Find an instrument name
 
@@ -212,8 +229,12 @@ The call **blocks** until the order fills, all phases expire, or an unrecoverabl
 
 | Preset | Typical wall-clock |
 |--------|-------------------|
-| `default` | ~7 minutes (passive first — may not fill for 2+ min) |
-| `patient` | ~7 minutes (longer passive window) |
+| `default` | ~7 minutes (options; passive first — may not fill for 2+ min) |
+| `patient` | ~7 minutes (illiquid options) |
+| `fast` | ~1 minute (options aggressive limit) |
+| `perp_default` | ~3 minutes (perps/futures) |
+| `perp_fast` | ~1 minute (perps/futures) |
+| `market` | ~30 seconds (perps/futures only) |
 | `fast` | ~1 minute (aggressive only) |
 
 If the call returns quickly with `failed` and zero fill, check the symbol and book — not the preset timing.
@@ -241,7 +262,7 @@ BTCUSD-10JUL26-63000-C
 
 **Quantity:** minimum **0.01** contracts.
 
-**Prices:** Coincall quotes premiums in **USD**. Use `result.avg_price` and `result.price_currency == "USD"`.
+**Prices:** Coincall quotes option premiums in **USD**. Use `result.avg_price` and `result.price_currency == "USD"`. Perpetuals use the same USD quote currency; see [Perpetuals and futures](#perpetuals-and-futures) (`BTCUSD` / `BTC-PERP`).
 
 ---
 
@@ -274,19 +295,102 @@ BTC-28MAR26-100000-C
 
 **Quantity:** Deribit options trade in **contracts**. Minimum size is **0.1** contracts. CryoExecute passes your `qty` through to Deribit (rounded to 0.1 increments).
 
-**Prices and fees:** Deribit quotes option premiums in **BTC**, not USD. All prices in `ExecutionResult` (`avg_price_btc`, `fee_btc`) use BTC. To approximate USD, multiply by the BTC index price at fill time.
+**Prices and fees:** Deribit quotes option premiums in **BTC**, not USD. Option fills populate `avg_price_btc` / `fee_btc`. Inverse futures/perps quote in **USD** (`price_currency = "USD"`). Linear USDC instruments use USDC quotes (reported as USD-compatible numerics with `price_currency` from the fill).
 
 ---
 
-## Buy, sell, and reduce-only
+## Perpetuals and futures
+
+CryoExecute treats perps and dated futures as first-class instruments alongside options. Use **derivative presets** (`perp_default`, `perp_fast`, `market`) — not option `default` / `fast` — when you want the faster schedule.
+
+### Quantity (always base coin)
+
+Public API `qty` is always in **base coin**, regardless of venue quirks:
+
+| Venue / product | Example symbol | `qty=0.1` means | Exchange amount |
+|-----------------|----------------|-----------------|-----------------|
+| Deribit inverse perp | `BTC-PERPETUAL` | 0.1 BTC | ~USD notional (`0.1 × mark`, snapped to $10) |
+| Deribit linear perp | `BTC_USDC-PERPETUAL` | 0.1 BTC | 0.1 BTC |
+| Deribit dated inverse | `BTC-25DEC26` | 0.1 BTC | USD notional (same model as inverse perp) |
+| Coincall linear perp | `BTCUSD` or `BTC-PERP` | 0.1 BTC | 0.1 BTC |
+| Options (either venue) | `BTC-…-C` / `BTCUSD-…-C` | contracts | contracts (unchanged) |
+
+### Symbols
+
+**Deribit**
+
+| Kind | Pattern | Example |
+|------|---------|---------|
+| Inverse perpetual | `{BTC\|ETH}-PERPETUAL` | `BTC-PERPETUAL` |
+| Linear perpetual | `{BTC\|ETH}_USDC-PERPETUAL` | `BTC_USDC-PERPETUAL` |
+| Dated inverse future | `{BTC\|ETH}-{DMMMYY}` | `BTC-25DEC26` |
+| Dated linear future | `{BTC\|ETH}_USDC-{DMMMYY}` | `BTC_USDC-25DEC26` |
+
+**Coincall** — linear USDⓈ perps only (no dated futures in the public API):
+
+| API symbol | Alias accepted |
+|------------|----------------|
+| `BTCUSD` | `BTC-PERP` |
+| `ETHUSD` | `ETH-PERP` |
+
+### Open / close example (Deribit testnet)
+
+```toml
+[account]
+exchange      = "deribit"
+environment   = "testnet"
+client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+preset = "market"          # or "perp_default" for phased limits (~3 min)
+poll_interval_sec = 2.0
+```
+
+```python
+from cryoexecute import DeribitExecutor
+import time
+
+ex = DeribitExecutor.from_config_file("execute.toml")
+
+# Open ~0.1 BTC long perpetual
+r1 = ex.buy("BTC-PERPETUAL", 0.1)
+assert r1.success, r1.error
+
+time.sleep(3)
+
+# Flatten (reads position size; reduce-only)
+r2 = ex.close("BTC-PERPETUAL")
+assert r2.success, r2.error
+
+print(ex.get_positions())  # should be empty for this symbol
+```
+
+With `preset = "perp_default"`, the same calls use passive → fair → aggressive limits (0.5% buffer, 10s requotes) instead of market orders.
+
+### Coincall perpetual
+
+```python
+from cryoexecute import CoincallExecutor
+
+ex = CoincallExecutor.from_config_file("execute.toml")  # preset = perp_default or market
+r1 = ex.buy("BTCUSD", 0.1)       # or "BTC-PERP"
+r2 = ex.close("BTCUSD")
+```
+
+---
+
+## Buy, sell, close, and reduce-only
 
 | Action | Method | Typical use |
 |--------|--------|-------------|
-| Buy | `ex.buy(symbol, qty)` | Open a long (buy a call or put) |
-| Sell | `ex.sell(symbol, qty)` | Open a short (sell to open) |
-| Sell reduce-only | `ex.sell(symbol, qty, reduce_only=True)` | Close an existing long |
+| Buy | `ex.buy(symbol, qty)` | Open / increase a long |
+| Sell | `ex.sell(symbol, qty)` | Open / increase a short |
+| Sell reduce-only | `ex.sell(symbol, qty, reduce_only=True)` | Close part of a long |
+| Close | `ex.close(symbol)` or `ex.close(symbol, qty=…)` | Flatten (or partially reduce) using position size |
+| Positions | `ex.get_positions()` / `ex.get_position(symbol)` | Inventory helpers |
 
-**reduce-only** tells the exchange the order may only **reduce** an open position, not increase or flip it. Use this when closing a long you already hold.
+**reduce-only** tells the exchange the order may only **reduce** an open position. `close()` always uses reduce-only and picks the opposite side from the open position.
 
 Default for sells is controlled in config:
 
@@ -295,7 +399,7 @@ Default for sells is controlled in config:
 sell_reduce_only = false   # set true if your app mostly closes longs
 ```
 
-When `reduce_only=True`, CryoExecute uses the **close phases** from your config (`[[sell_phases]]` or shared `[[phases]]`).
+When `reduce_only=True` (or `close()`), CryoExecute uses the **close phases** from your profile (same preset list for open and close unless you use custom `[[buy_phases]]` / `[[sell_phases]]`).
 
 ---
 
@@ -316,13 +420,28 @@ api_secret   = "${COINCALL_API_SECRET_PROD}"
 poll_interval_sec  = 2.0
 cancel_on_timeout  = true
 sell_reduce_only   = false
-preset = "default"                           # recommended; see "Core feature" section
+preset = "default"                           # options; use perp_default / market for perps
 
 [logging]
 level = "INFO"
 ```
 
-### Full example (Deribit testnet)
+### Full example (Deribit testnet — perpetual)
+
+```toml
+[account]
+exchange      = "deribit"
+environment   = "testnet"
+client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+poll_interval_sec  = 2.0
+cancel_on_timeout  = true
+preset = "perp_default"                      # or "market" / "perp_fast"
+```
+
+### Full example (Deribit testnet — options via custom phases)
 
 ```toml
 [account]
@@ -359,7 +478,7 @@ reprice_interval_sec = 30
 | Section | Purpose |
 |---------|---------|
 | `[account]` | Exchange (`coincall` default, or `deribit`), environment, credentials |
-| `[execution]` | Polling, cleanup, sell default, **`preset`** (`default` \| `fast` \| `patient`) |
+| `[execution]` | Polling, cleanup, sell default, **`preset`** (`default` \| `fast` \| `patient` \| `perp_default` \| `perp_fast` \| `market`) |
 | `[logging]` | Log verbosity |
 | `[[phases]]` | Shared phases for buy and sell (1–3 entries) |
 | `[[buy_phases]]` | Optional buy-only phases (overrides `[[phases]]` for buys) |
@@ -367,10 +486,10 @@ reprice_interval_sec = 30
 
 **Rules:**
 
-- Prefer **`execution.preset`** for standard behaviour (`default`, `fast`, `patient`). Custom `[[phases]]` only when you need non-standard timing.
+- Prefer **`execution.preset`** for standard behaviour. Options: `default` / `fast` / `patient`. Perps/futures: `perp_default` / `perp_fast` / `market`. Custom `[[phases]]` only when you need non-standard timing.
 - Use **`execution.preset`** *or* **`[[phases]]`**, not both (preset wins if both are set).
 - Maximum **3 phases** per side.
-- **`buy()` / `sell()` block** for the sum of phase durations (~7 min for `default`, ~1 min for `fast`).
+- **`buy()` / `sell()` block** for the sum of phase durations (~7 min for option `default`, ~3 min for `perp_default`, ~1 min for `fast`/`perp_fast`).
 - Production Coincall: `environment = "production"` and `COINCALL_API_KEY_PROD` / `COINCALL_API_SECRET_PROD` in `.env`.
 - Production Deribit: `exchange = "deribit"`, `environment = "production"`, and `${DERIBIT_CLIENT_ID_PROD}` / `${DERIBIT_CLIENT_SECRET_PROD}` in `.env`.
 
@@ -431,35 +550,29 @@ You write one line of code; the package handles order placement, fill tracking, 
 
 ## Execution phases
 
-An **execution phase** is a timed window with a **pricing strategy**. Phases run **in order** — CryoExecute does not skip ahead unless you configure a single-phase preset like `fast`.
+An **execution phase** is a timed window with a **pricing strategy** (or a single market order when `mode = "market"`). Phases run **in order**.
 
-**The `default` preset (recommended):**
+**Option `default` (recommended for options):**
 
 | Phase | Duration | Buy behaviour | Fill expectation |
 |-------|----------|---------------|------------------|
-| 1 — Passive | 2 min | Limit at **bid** (join buyers) | Often **no fill** — waits for a seller to hit you |
-| 2 — Fair | 2 min | Slide from fair toward ask | More likely to fill; modestly worse price |
-| 3 — Aggressive | 3 min | Ask × (1 + 2% buffer) | Prioritises fill; crosses the spread |
+| 1 — Passive | 2 min | Limit at **bid** | Often **no fill** — waits for a seller to hit you |
+| 2 — Fair | 2 min | Slide from fair toward ask | More likely; modestly worse price |
+| 3 — Aggressive | 3 min | Ask × (1 + **2%** buffer) | Prioritises fill |
+
+**Perp `perp_default` (recommended for perps/futures limits):**
+
+| Phase | Duration | Buy behaviour | Notes |
+|-------|----------|---------------|-------|
+| 1 — Passive | 1 min | Limit at **bid** | Requote every **10s** |
+| 2 — Fair | 1 min | Fair slide | Requote every **10s** |
+| 3 — Aggressive | 1 min | Ask × (1 + **0.5%** buffer) | Tighter than options |
 
 Total wall-clock ≈ **sum of phase durations** plus a short grace period (~15 s) for exchange reporting lag.
 
-**Why phases matter:** A market order fills instantly at a poor price. A passive limit alone might never fill. Phases deliberately trade off **price quality** and **certainty of execution** over several minutes. This is the product — not a bug or network delay.
+**Why separate schedules?** Option books are slower and wider; perpetual books are faster and tighter. Reusing a 7-minute option schedule on a liquid perp leaves size resting longer than needed. Reusing a 3-minute perp schedule on an illiquid option may undershoot fill quality — use `patient` there instead.
 
-Configure custom phases in TOML (1–3 entries) when presets are not enough:
-
-```toml
-[[phases]]
-pricing = "passive"
-duration_sec = 120
-reprice_interval_sec = 60
-
-[[phases]]
-pricing = "aggressive"
-duration_sec = 60
-buffer_pct = 2.0
-```
-
-Or pick a [built-in preset](#built-in-presets) — **preferred for most users**.
+Configure custom phases in TOML (1–3 entries) when presets are not enough — or pick a [built-in preset](#built-in-presets).
 
 ---
 
@@ -506,26 +619,22 @@ You do not call requote yourself. Tune behaviour with `reprice_interval_sec` (ho
 
 ## Built-in presets
 
-Presets are **standardized phase sequences** — the primary way to configure execution. They are defined in `cryoexecute/presets.py` and referenced from `execute.toml`:
+See the tables under [Core feature: phased execution and presets](#core-feature-phased-execution-and-presets). Summary:
+
+| Family | Presets | Typical use |
+|--------|---------|-------------|
+| Options | `default`, `patient`, `fast` | Maker-friendly → urgent option limits |
+| Perps / futures | `perp_default`, `perp_fast`, `market` | Faster limits or immediate market |
 
 ```toml
 [execution]
-preset = "default"
+preset = "default"         # options
+# preset = "perp_default"  # perps / dated futures
 ```
 
-| Preset | Phases | Total time (approx.) | Best for |
-|--------|--------|----------------------|----------|
-| **`default`** | passive 2m → fair 2m → aggressive 3m | **~7 min** | Normal trading; starts passive, escalates only if needed |
-| **`patient`** | passive 3m → fair (0.5 aggression) 2m → aggressive 2m | **~7 min** | Illiquid options; extended passive window |
-| **`fast`** | aggressive 1m only | **~1 min** | Integration tests, urgent fills, liquid contracts — **not** the default trading pattern |
+When `preset` is set, any `[[phases]]` in the file are **ignored**. Derivative-only presets are refused on option symbols.
 
-**Choosing a preset:**
-
-- **Opening or closing a position in production** → `default` or `patient`
-- **Live test / CI / “does auth work?”** → `fast` (see `tests/live/`)
-- **Caller expects immediate fill** → wrong tool unless you use `fast`; even then expect ~60 s of repricing, not a market sweep
-
-When `preset` is set, any `[[phases]]` in the file are **ignored**. To use custom phases, remove or comment out `preset`.
+Public `qty` for derivatives is always in **base coin** (0.1 = 0.1 BTC). Deribit inverse converts to USD notional internally.
 
 ---
 
@@ -548,17 +657,14 @@ ex = CoincallExecutor.from_config_file("execute.toml")
 ### Execute trades
 
 ```python
-result = ex.buy(
-    symbol="BTC-28MAR26-100000-C",
-    qty=0.5,
-    reduce_only=False,       # optional; True only when closing a short
-)
+# Options
+result = ex.buy("BTC-28MAR26-100000-C", qty=0.5)
+result = ex.sell("BTC-28MAR26-100000-C", qty=0.5, reduce_only=True)
 
-result = ex.sell(
-    symbol="BTC-28MAR26-100000-C",
-    qty=0.5,
-    reduce_only=True,        # optional; closes long only
-)
+# Perpetuals (qty in BTC)
+result = ex.buy("BTC-PERPETUAL", qty=0.1)
+result = ex.close("BTC-PERPETUAL")          # flatten
+positions = ex.get_positions()
 ```
 
 ### Inspect results
@@ -568,17 +674,18 @@ result.success          # True only when status == "filled"
 result.status           # "filled" | "failed" | "partial" | "refused"
 result.symbol
 result.side             # "buy" | "sell"
-result.requested_qty
-result.filled_qty
-result.avg_price_btc    # Deribit fills only (BTC); None on Coincall
-result.fee_btc          # Deribit fees in BTC (None if unavailable)
-result.avg_price        # fill price in native currency (since 0.2.0)
-result.price_currency   # "USD" (Coincall) or "BTC" (Deribit)
-result.fee              # fee in native currency (often None on Coincall)
-result.order_id         # exchange order ID of the final leg
-result.phases_total     # number of phases configured for this direction
-result.elapsed_sec      # wall-clock seconds
-result.error            # human-readable message when not filled (None on success)
+result.requested_qty    # user-facing qty (base coin / contracts)
+result.filled_qty       # filled in the same unit as requested_qty when possible
+result.avg_price_btc    # Deribit option fills (BTC); often None on perps/Coincall
+result.fee_btc          # Deribit option fees in BTC
+result.avg_price        # fill price in native quote currency
+result.price_currency   # "BTC" (Deribit options), "USD" (Coincall / inverse perps), …
+result.fee
+result.fee_currency
+result.order_id
+result.phases_total
+result.elapsed_sec
+result.error
 ```
 
 ---
@@ -666,7 +773,7 @@ Raised when configuration or inputs are invalid. **No order is placed.**
 |------|-----------|---------------|
 | `load_config()` | `ValueError` | Missing credentials, unknown preset, 4+ phases |
 | `load_config()` | `FileNotFoundError` | `execute.toml` not found |
-| `buy()` / `sell()` | `ValueError` | `qty <= 0` |
+| `buy()` / `sell()` / `close()` | `ValueError` | `qty <= 0`; derivative preset used on an option |
 
 ```python
 from cryoexecute import load_config
@@ -701,12 +808,12 @@ Enable `level = "DEBUG"` in `[logging]` for detailed execution logs.
 
 ## Examples
 
-### Open a long — buy a put
+### Open a long option — buy a put
 
 ```python
 from cryoexecute import DeribitExecutor
 
-ex = DeribitExecutor.from_config_file("execute.toml")
+ex = DeribitExecutor.from_config_file("execute.toml")  # preset = default|fast|patient
 result = ex.buy("BTC-28MAR26-90000-P", qty=0.2)
 
 print(f"{result.status}: filled {result.filled_qty}/{result.requested_qty}")
@@ -714,47 +821,71 @@ if result.avg_price_btc:
     print(f"Premium: {result.avg_price_btc:.6f} BTC")
 ```
 
-### Close a long — sell reduce-only
-
-You hold 0.2 contracts of `BTC-28MAR26-90000-P` and want to exit:
+### Close an option long — sell reduce-only
 
 ```python
 result = ex.sell("BTC-28MAR26-90000-P", qty=0.2, reduce_only=True)
 ```
 
-Or set the default in config:
-
-```toml
-[execution]
-sell_reduce_only = true
-```
-
-```python
-result = ex.sell("BTC-28MAR26-90000-P", qty=0.2)
-```
-
-### Quick test with `fast` preset
+### Perpetual roundtrip (market)
 
 ```toml
 [account]
-environment   = "testnet"
-client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+exchange = "deribit"
+environment = "testnet"
+client_id = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+preset = "market"
+```
+
+```python
+from cryoexecute import DeribitExecutor
+import time
+
+ex = DeribitExecutor.from_config_file("execute.toml")
+open_res = ex.buy("BTC-PERPETUAL", 0.1)
+print(open_res.status, open_res.filled_qty, open_res.avg_price, open_res.price_currency)
+time.sleep(3)
+close_res = ex.close("BTC-PERPETUAL")
+print(close_res.status, close_res.filled_qty)
+```
+
+### Perpetual roundtrip (phased limits)
+
+Same as above with `preset = "perp_default"` — open/close use passive → fair → aggressive (~3 min max each leg). On liquid books, passive often fills in seconds.
+
+### Coincall perpetual
+
+```python
+from cryoexecute import CoincallExecutor
+
+ex = CoincallExecutor.from_config_file("execute.toml")  # preset = perp_default|market
+ex.buy("BTC-PERP", 0.1)
+ex.close("BTCUSD")
+```
+
+### Quick option test with `fast` preset
+
+```toml
+[account]
+exchange = "deribit"
+environment = "testnet"
+client_id = "${DERIBIT_CLIENT_ID_TEST}"
 client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
 
 [execution]
 preset = "fast"
-
-[logging]
-level = "INFO"
 ```
 
 ```bash
 cryoexecute -c execute.toml buy BTC-28MAR26-95000-P 0.1
 ```
 
-### Different behaviour for buy vs sell
+### Different behaviour for buy vs sell (custom phases)
 
-Patient on entry, aggressive on exit:
+Patient on entry, aggressive on exit — unset `preset` and use:
 
 ```toml
 [[buy_phases]]
@@ -808,11 +939,11 @@ cryoexecute/logs/
 | Symptom | Check |
 |---------|-------|
 | `ValueError: client_id` | `.env` loaded? Variables match `${...}` in TOML? |
-| Order open for minutes, no fill yet | **Expected** with `default`/`patient` phase 1 (passive). Wait for phase escalation or use `fast` |
-| `refused` immediately | Symbol typo? Market open? Any bid/ask on the book? |
-| `failed` after long wait | Phases too passive for this contract; try `fast` or shorter `duration_sec` on early phases |
-| `partial` fill | Normal in thin markets; reduce size or use more aggressive final phase |
-| `Invalid params` from exchange | Coincall: qty below 0.01; Deribit: qty below 0.1 or not a 0.1 increment |
+| Order open for minutes, no fill yet | **Expected** with option `default`/`patient` or `perp_default` phase 1 (passive). Wait for escalation or use `fast` / `perp_fast` / `market` |
+| `refused` immediately | Symbol typo? Empty book? Wrong product for preset? |
+| `failed` after long wait | Phases too passive; try `fast` / `perp_fast` / `market` or shorter early phases |
+| `ValueError: preset=... only supported for perpetuals/futures` | Used `perp_*` or `market` on an option symbol |
+| `Invalid params` from exchange | Coincall options: qty below 0.01; Deribit options: qty below 0.1; inverse perps: amount must be a contract multiple |
 | Auth errors | Wrong environment (testnet key on production or vice versa) |
 
 ### Testnet vs production
@@ -828,12 +959,14 @@ Always verify `environment` and `exchange` match the API keys in `.env`.
 
 ## Limitations
 
-- **Single leg only** — one symbol per `buy()` / `sell()` call.
-- **Limit orders only** — no market-order mode; aggression comes from phase pricing (`aggressive` crosses spread after passive/fair phases).
-- **Phased, blocking calls** — `buy()` / `sell()` wait through all phases (typically **~7 min** with `default`, **~1 min** with `fast`); not async, not instant.
-- **No RFQ / block trades** — limit-order execution only.
-- **No position discovery** — you must track what you hold; the library does not choose symbols or sizes.
-- **Coincall fees** — not reported in `ExecutionResult` today.
+- **Single leg only** — one symbol per `buy()` / `sell()` / `close()` call.
+- **Options: limit phases only** — no market-order mode for options; use `default` / `fast` / `patient`.
+- **Perps/futures:** limit schedules (`perp_default`, `perp_fast`) **or** `market`.
+- **Phased, blocking calls** — typically **~7 min** (option `default`), **~3 min** (`perp_default`), **~30 s** (`market`); not async.
+- **No RFQ / block trades.**
+- **Positions:** `get_positions()` / `close()` help with inventory; the library still does not choose symbols or strategy sizes.
+- **Coincall:** linear perps only (no dated futures); option fees may be absent from `ExecutionResult`.
+- **Deribit inverse sizing:** public qty is BTC; the adapter sends USD notional.
 
 ---
 
@@ -845,6 +978,7 @@ CryoExecute/
 ├── CHANGELOG.md              Version history
 ├── AGENTS.md                 Notes for AI coding agents
 ├── execute.example.toml      Config template (Coincall production default)
+├── execute.deribit-perp.example.toml  Deribit testnet perp template
 ├── accounts.example.toml     Named account registry template
 ├── .env.example              Credential template
 ├── pyproject.toml            Dependencies

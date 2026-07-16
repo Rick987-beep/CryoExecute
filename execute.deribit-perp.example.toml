@@ -1,0 +1,28 @@
+# execute.deribit-perp.example.toml — Deribit testnet perpetual example
+#
+# Setup:
+#   cp execute.deribit-perp.example.toml execute.toml
+#   Ensure DERIBIT_CLIENT_ID_TEST / DERIBIT_CLIENT_SECRET_TEST in .env
+#
+# Symbols: BTC-PERPETUAL, ETH-PERPETUAL, BTC-25DEC26, …
+# Qty is always base coin (0.1 = 0.1 BTC).
+#
+# Presets (derivatives only — do not use option default/fast here):
+#   perp_default — passive 1m → fair 1m → aggressive 1m (~3 min, 0.5% buffer, reprice 10s)
+#   perp_fast    — aggressive 1m (~1 min)
+#   market       — single market order (~30 s)
+
+[account]
+exchange      = "deribit"
+environment   = "testnet"
+client_id     = "${DERIBIT_CLIENT_ID_TEST}"
+client_secret = "${DERIBIT_CLIENT_SECRET_TEST}"
+
+[execution]
+poll_interval_sec  = 2.0
+cancel_on_timeout  = true
+sell_reduce_only   = false
+preset = "perp_default"
+
+[logging]
+level = "INFO"

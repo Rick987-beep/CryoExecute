@@ -24,7 +24,8 @@ def build_deribit(
     environment: str = "testnet",
     base_url: str = None,
 ):
-    """Construct Deribit auth, market data, and executor instances."""
+    """Construct Deribit auth, market data, executor, and account instances."""
+    from cryoexecute.exchanges.deribit.account import DeribitAccountManager
     from cryoexecute.exchanges.deribit.auth import DeribitAuth
     from cryoexecute.exchanges.deribit.executor import DeribitExecutorAdapter
     from cryoexecute.exchanges.deribit.market_data import DeribitMarketDataAdapter
@@ -35,9 +36,11 @@ def build_deribit(
         base_url=base_url,
         environment=environment,
     )
+    market_data = DeribitMarketDataAdapter(auth)
     return {
         "auth": auth,
-        "market_data": DeribitMarketDataAdapter(auth),
-        "executor": DeribitExecutorAdapter(auth),
+        "market_data": market_data,
+        "executor": DeribitExecutorAdapter(auth, market_data=market_data),
+        "account": DeribitAccountManager(auth),
         "state_map": DERIBIT_STATE_MAP,
     }

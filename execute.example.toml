@@ -13,11 +13,18 @@
 #   buy() / sell() BLOCK for the preset duration.  Orders are LIMIT orders
 #   walked through phases — NOT instant market orders at bid/ask.
 #
+#   OPTIONS:
 #   default  — passive 2m → fair 2m → aggressive 3m  (~7 min)  RECOMMENDED
 #   patient  — passive 3m → fair 2m → aggressive 2m  (~7 min)  illiquid names
 #   fast     — aggressive 1m only                      (~1 min)  tests / urgent
 #
+#   PERPS / FUTURES (separate schedules — do not reuse option presets):
+#   perp_default — passive 1m → fair 1m → aggressive 1m (~3 min, 0.5% buffer, reprice 10s)
+#   perp_fast    — aggressive 1m                        (~1 min, 0.5% buffer, reprice 10s)
+#   market       — single market order                  (~30 s)
+#
 # Phase 1 (passive): buy rests at BID, sell rests at ASK — may not fill quickly.
+# Perps: BTCUSD / BTC-PERP (Coincall), BTC-PERPETUAL (Deribit). Qty is base coin.
 # ---------------------------------------------------------------------------
 
 [account]
@@ -31,7 +38,7 @@ api_secret   = "${COINCALL_API_SECRET_PROD}"
 poll_interval_sec  = 2.0
 cancel_on_timeout  = true
 sell_reduce_only   = false
-preset = "default"                               # default | fast | patient
+preset = "default"                               # options: default|fast|patient — perps: perp_default|perp_fast|market
 
 [logging]
 level = "INFO"

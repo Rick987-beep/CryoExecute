@@ -216,6 +216,12 @@ class FillManager:
 
         phase = self._current_phase
 
+        # ── Market phase ──────────────────────────────────────────────────────
+        if phase and phase.mode == "market":
+            return self._place_market_orders(
+                legs, lifecycle_id, purpose, reduce_only
+            )
+
         # ── RFQ first phase ───────────────────────────────────────────────────
         # When the first configured phase has mode="rfq" we skip limit order
         # placement entirely and fire the RFQ immediately.  If it succeeds we
@@ -477,7 +483,8 @@ class FillManager:
         last_phase = self._phases[-1] if self._phases else None
         _active = phase or last_phase
         phase_pricing = (
-            "rfq" if (_active and _active.mode == "rfq")
+            "market" if (_active and _active.mode == "market")
+            else "rfq" if (_active and _active.mode == "rfq")
             else (_active.pricing if _active else "unknown")
         )
         return FillResult(
@@ -494,16 +501,115 @@ class FillManager:
     def _detect_currency(self, symbol: str) -> Currency:
         """Detect currency from orderbook for a symbol."""
         try:
-            ob = self._market_data.get_option_orderbook(symbol)
+            ob = self._fetch_orderbook(symbol)
             if ob:
                 raw = ob.get("_currency")
                 if raw:
                     return Currency(raw)
-                if float(ob.get("_mark_btc", 0)) > 0:
+                if float(ob.get("_mark_btc") or 0) > 0:
                     return Currency.BTC
         except Exception:
             pass
         return Currency.USD
+
+    def _fetch_orderbook(self, symbol: str) -> Optional[dict]:
+        """Prefer generalized get_orderbook; fall back to option method."""
+        get_ob = getattr(self._market_data, "get_orderbook", None)
+        if callable(get_ob):
+            try:
+                ob = get_ob(symbol)
+                if isinstance(ob, dict) and (
+                    "bids" in ob or "asks" in ob or "_currency" in ob or "mark" in ob
+                ):
+                    return ob
+            except Exception:
+                pass
+        return self._market_data.get_option_orderbook(symbol)
+
+    def _place_market_orders(
+        self,
+        legs: List[Any],
+        lifecycle_id: str,
+        purpose: "OrderPurpose",
+        reduce_only: bool,
+    ) -> FillResult:
+        """Place market orders for all legs (no orderbook pricing)."""
+        phase = self._current_phase
+        phase_label = (
+            f"phase {self._phase_index + 1}/{len(self._phases)} (market)"
+        )
+        _execution_logger.info({
+            "event": "PHASE_ENTERED",
+            "trade_id": lifecycle_id,
+            "phase_index": self._phase_index + 1,
+            "phase_total": len(self._phases),
+            "pricing": "market",
+            "direction": self._direction,
+        })
+
+        for idx, leg in enumerate(legs):
+            symbol = leg.symbol if hasattr(leg, "symbol") else leg["symbol"]
+            qty = leg.qty if hasattr(leg, "qty") else leg["qty"]
+            side = leg.side if hasattr(leg, "side") else leg["side"]
+
+            if self._detected_currency is None:
+                self._detected_currency = self._detect_currency(symbol)
+
+            record = self._order_manager.place_order(
+                lifecycle_id=lifecycle_id,
+                leg_index=idx,
+                purpose=purpose,
+                symbol=symbol,
+                side=side,
+                qty=qty,
+                price=None,
+                reduce_only=reduce_only,
+                order_type=2,
+            )
+            if not record:
+                if self._best_effort:
+                    logger.warning(
+                        "FillManager: market placement rejected for %s — skipping",
+                        symbol,
+                    )
+                    self._skipped_symbols.append(symbol)
+                    self._legs.append(_LegState(
+                        symbol=symbol, qty=qty, side=side, leg_index=idx,
+                        skipped=True, skip_reason="placement_rejected",
+                    ))
+                    continue
+                logger.error(
+                    "FillManager: market placement failed for %s — cancelling all",
+                    symbol,
+                )
+                self._cancel_placed()
+                return self._make_result(
+                    FillStatus.REFUSED, error=f"placement_failed:{symbol}"
+                )
+
+            ls = _LegState(
+                symbol=symbol, qty=qty, side=side, leg_index=idx,
+                order_id=record.order_id,
+                filled_qty=record.filled_qty,
+                fill_price=record.avg_fill_price,
+                fee=record.fee,
+            )
+            self._legs.append(ls)
+            if hasattr(leg, "order_id"):
+                leg.order_id = record.order_id
+            logger.info(
+                "FillManager: market %s %sx %s (order %s) [%s]",
+                side, qty, symbol, record.order_id, phase_label,
+            )
+
+        placed = [l for l in self._legs if not l.skipped]
+        if not placed:
+            return self._make_result(
+                FillStatus.REFUSED, error="no orders placed"
+            )
+        if all(l.is_filled for l in placed):
+            return self._make_result(FillStatus.FILLED)
+        return self._make_result(FillStatus.PENDING)
 
     # -- Internal: fill polling -----------------------------------------------
 
@@ -627,7 +733,10 @@ class FillManager:
             self._requote_unfilled(is_phase_transition=True)
             return FillStatus.REQUOTED
 
-        # Within-phase reprice
+        # Within-phase reprice (limit only — market orders are not repriced)
+        if phase.mode == "market":
+            return FillStatus.PENDING
+
         if reprice_elapsed >= phase.reprice_interval:
             logger.info(
                 f"FillManager: repricing within phase {self._phase_index + 1} "
@@ -888,7 +997,7 @@ class FillManager:
     ) -> Optional[Price]:
         """Compute order price using PricingEngine. Returns Price with currency."""
         try:
-            ob = self._market_data.get_option_orderbook(symbol)
+            ob = self._fetch_orderbook(symbol)
             if not ob:
                 return None
 
@@ -921,10 +1030,12 @@ class FillManager:
         best_ask = float(ob["asks"][0]["price"]) if ob.get("asks") else None
         best_bid = float(ob["bids"][0]["price"]) if ob.get("bids") else None
 
-        mark_btc = float(ob.get("_mark_btc", 0))
-        mark_usd = float(ob.get("mark", 0))
+        mark_btc_raw = ob.get("_mark_btc")
+        mark_btc = float(mark_btc_raw) if mark_btc_raw is not None else 0.0
+        mark_usd_raw = ob.get("mark")
+        mark_usd = float(mark_usd_raw) if mark_usd_raw is not None else 0.0
 
-        # Prefer explicit _currency tag (set by exchange adapters in Phase 3.1)
+        # Prefer explicit _currency tag (set by exchange adapters)
         raw_currency = ob.get("_currency")
         if raw_currency:
             currency = Currency(raw_currency)
@@ -936,7 +1047,8 @@ class FillManager:
             currency = Currency.USD
             mark = mark_usd if mark_usd > 0 else None
 
-        index_price = float(ob.get("_index_price", 0)) or None
+        index_raw = ob.get("_index_price")
+        index_price = float(index_raw) if index_raw not in (None, 0, 0.0) else None
 
         return OrderbookSnapshot(
             symbol=symbol,

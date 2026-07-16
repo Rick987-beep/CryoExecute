@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cryoexecute"
-version = "0.2.0"
-description = "Single-leg Deribit and Coincall option execution with phased limit-order repricing"
+version = "0.3.0"
+description = "Single-leg Deribit and Coincall options/futures/perp execution with phased limits and market presets"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Proprietary" }
@@ -31,5 +31,6 @@ include = ["cryoexecute*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
-    "live: Coincall/Deribit integration (requires credentials in .env)",
+    "live: Coincall/Deribit integration with real fills (requires credentials in .env)",
+    "probe: Real public/auth endpoint checks without intentional fills",
 ]

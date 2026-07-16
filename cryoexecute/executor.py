@@ -1,18 +1,13 @@
 """
-Blocking single-leg option executors (Deribit and Coincall).
+Blocking single-leg executors (Deribit and Coincall).
+
+Supports options (phased limits) and futures/perpetuals (limits or
+``preset = "market"``). Public ``qty`` is always in base coin (e.g. 0.1 BTC);
+adapters convert to exchange units.
 
 Wire-up::
 
-    execute.toml  →  load_config()  →  DeribitExecutor | CoincallExecutor  →  buy() / sell()
-
-Each ``buy()`` / ``sell()`` runs the phased FillManager loop: 1–3 limit-order
-phases from config (see ``execution.preset`` or ``[[phases]]``).  Calls block
-for the sum of phase durations — typically ~7 minutes with the ``default``
-preset, not milliseconds.  Phase 1 is usually passive (join bid/ask, no spread
-cross) unless ``preset = "fast"``.
-
-Shared execution logic lives in module-level helpers so both exchange-specific
-executor classes stay thin.
+    execute.toml  →  load_config()  →  DeribitExecutor | CoincallExecutor  →  buy() / sell() / close()
 """
 
 from __future__ import annotations
@@ -20,7 +15,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from typing import Optional, Union
+from typing import Any, List, Optional, Union
 
 from cryoexecute.config import ExecuteConfig, load_config
 from cryoexecute.execution.currency import Currency
@@ -28,8 +23,16 @@ from cryoexecute.execution.fill_manager import FillManager
 from cryoexecute.execution.fill_result import FillResult, FillStatus
 from cryoexecute.exchanges.coincall import build_coincall
 from cryoexecute.exchanges.deribit import build_deribit
+from cryoexecute.instruments import (
+    is_derivative,
+    is_deribit_inverse,
+    normalize_symbol,
+    price_currency_for,
+)
 from cryoexecute.order_manager import OrderManager, OrderPurpose
+from cryoexecute.presets import DERIVATIVE_ONLY_PRESETS
 from cryoexecute.result import ExecutionResult
+from cryoexecute.sizing import exchange_amount_to_base, to_exchange_amount
 
 logger = logging.getLogger(__name__)
 
@@ -102,9 +105,14 @@ def _to_execution_result(
     requested_qty: float,
     started: float,
     default_currency: str = "BTC",
+    filled_qty_override: Optional[float] = None,
 ) -> ExecutionResult:
     leg = result.legs[0] if result.legs else None
-    filled_qty = leg.filled_qty if leg else 0.0
+    filled_qty = (
+        filled_qty_override
+        if filled_qty_override is not None
+        else (leg.filled_qty if leg else 0.0)
+    )
     order_id = leg.order_id if leg else None
 
     price_currency = default_currency
@@ -153,6 +161,60 @@ def _to_execution_result(
     )
 
 
+def _assert_preset_allowed(config: ExecuteConfig, symbol: str, exchange: str) -> None:
+    """Refuse derivative-only presets on options (and document the split)."""
+    preset = config.execution.preset
+    if not preset or preset not in DERIVATIVE_ONLY_PRESETS:
+        return
+    if not is_derivative(symbol, exchange=exchange):
+        raise ValueError(
+            f"preset={preset!r} is only supported for perpetuals/futures, "
+            f"not options (got {symbol!r}). "
+            f"Use default/fast/patient for options, or perp_default/perp_fast/market "
+            f"for derivatives."
+        )
+
+
+def _resolve_exchange_qty(
+    exchange: str,
+    symbol: str,
+    qty_base: float,
+    market_data: Any,
+) -> float:
+    """Convert public base-coin qty to venue amount."""
+    if exchange != "deribit" or not is_deribit_inverse(symbol):
+        return to_exchange_amount(qty_base, symbol, exchange)
+
+    mark = None
+    contract_size = None
+    meta = None
+    if hasattr(market_data, "get_ticker"):
+        ticker = market_data.get_ticker(symbol)
+        if ticker:
+            mark = float(ticker.get("mark_price") or 0) or None
+    if hasattr(market_data, "get_instrument"):
+        meta = market_data.get_instrument(symbol)
+        if meta:
+            contract_size = float(meta.get("contract_size") or 0) or None
+            if mark is None:
+                # fall back later via orderbook
+                pass
+    if mark is None:
+        ob = None
+        if hasattr(market_data, "get_orderbook"):
+            ob = market_data.get_orderbook(symbol)
+        if ob and ob.get("mark"):
+            mark = float(ob["mark"])
+    return to_exchange_amount(
+        qty_base,
+        symbol,
+        exchange,
+        mark_price=mark,
+        contract_size=contract_size,
+        instrument_meta=meta,
+    )
+
+
 def _run_execution(
     config: ExecuteConfig,
     order_manager: OrderManager,
@@ -163,10 +225,20 @@ def _run_execution(
     reduce_only: bool,
     is_close: bool,
     result_currency: str,
+    requested_qty: Optional[float] = None,
+    filled_qty_scale: Optional[float] = None,
 ) -> ExecutionResult:
+    """
+    Run FillManager for ``qty`` in *exchange* units.
+
+    ``requested_qty`` is the user-facing base-coin size reported on the result.
+    ``filled_qty_scale`` if set multiplies exchange fill qty into base coin
+    (e.g. 1/mark for inverse USD fills).
+    """
     if qty <= 0:
         raise ValueError("qty must be > 0")
 
+    display_qty = requested_qty if requested_qty is not None else qty
     profile = config.build_profile()
     lifecycle_id = f"exec-{uuid.uuid4().hex[:12]}"
     direction = "close" if is_close else "open"
@@ -185,8 +257,8 @@ def _run_execution(
     phases_total = len(profile.close_phases if is_close else profile.open_phases)
 
     logger.info(
-        "Starting %s %s x %s (reduce_only=%s, lifecycle=%s)",
-        side, qty, symbol, reduce_only, lifecycle_id,
+        "Starting %s %s x %s (exchange_qty=%s, reduce_only=%s, lifecycle=%s)",
+        side, display_qty, symbol, qty, reduce_only, lifecycle_id,
     )
 
     result = None
@@ -203,7 +275,7 @@ def _run_execution(
     except Exception as exc:
         logger.exception("Execution failed for %s", symbol)
         return _failed_result(
-            symbol, side, qty, phases_total, started, str(exc), result_currency
+            symbol, side, display_qty, phases_total, started, str(exc), result_currency
         )
     finally:
         if (
@@ -216,14 +288,24 @@ def _run_execution(
             except Exception:
                 logger.warning("cancel_all failed for %s", lifecycle_id)
 
+    filled_override = None
+    if filled_qty_scale is not None and result.legs:
+        filled_override = float(result.legs[0].filled_qty) * filled_qty_scale
+
     return _to_execution_result(
-        result, symbol, side, qty, started, default_currency=result_currency
+        result,
+        symbol,
+        side,
+        display_qty,
+        started,
+        default_currency=result_currency,
+        filled_qty_override=filled_override,
     )
 
 
 class DeribitExecutor:
     """
-    Single-leg Deribit option buyer/seller with phased limit execution.
+    Single-leg Deribit buyer/seller for options, futures, and perpetuals.
 
     Construct via ``from_config_file("execute.toml")`` or
     ``from_config(load_config(...))``.
@@ -240,6 +322,8 @@ class DeribitExecutor:
             base_url=config.account.base_url,
         )
         self._market_data = components["market_data"]
+        self._executor_adapter = components["executor"]
+        self._account = components.get("account")
         self._order_manager = OrderManager(
             components["executor"],
             exchange_state_map=components["state_map"],
@@ -254,7 +338,7 @@ class DeribitExecutor:
         return cls(load_config(path, load_dotenv=load_dotenv))
 
     def buy(self, symbol: str, qty: float, reduce_only: bool = False) -> ExecutionResult:
-        """Buy ``qty`` contracts (min 0.1). Symbol e.g. ``BTC-28MAR26-100000-C``."""
+        """Buy ``qty`` in base coin (options: contracts; perps: BTC/ETH)."""
         return self._execute(symbol, qty, "buy", reduce_only, is_close=reduce_only)
 
     def sell(
@@ -263,10 +347,55 @@ class DeribitExecutor:
         qty: float,
         reduce_only: Optional[bool] = None,
     ) -> ExecutionResult:
-        """Sell ``qty`` contracts (min 0.1)."""
+        """Sell ``qty`` in base coin."""
         if reduce_only is None:
             reduce_only = self._config.execution.sell_reduce_only
         return self._execute(symbol, qty, "sell", reduce_only, is_close=reduce_only)
+
+    def close(self, symbol: str, qty: Optional[float] = None) -> ExecutionResult:
+        """Flatten (or partially reduce) a futures/perp position at the configured preset."""
+        symbol = normalize_symbol(symbol, exchange="deribit")
+        if self._account is None:
+            raise RuntimeError("account manager not available")
+        pos = self._account.get_position(symbol)
+        if pos is None:
+            return _failed_result(
+                symbol,
+                "sell",
+                qty or 0.0,
+                0,
+                time.time(),
+                "no open position",
+                price_currency_for(symbol, "deribit"),
+            )
+        direction = (pos.get("direction") or "").lower()
+        side = "sell" if direction in ("buy", "long") else "buy"
+        if qty is None:
+            if pos.get("size_currency") is not None:
+                qty = abs(float(pos["size_currency"]))
+            elif is_deribit_inverse(symbol):
+                mark = float(pos.get("mark_price") or 0)
+                qty = exchange_amount_to_base(
+                    abs(float(pos["size"])),
+                    symbol,
+                    "deribit",
+                    mark_price=mark or None,
+                )
+            else:
+                qty = abs(float(pos["size"]))
+        return self._execute(symbol, qty, side, reduce_only=True, is_close=True)
+
+    def get_positions(self) -> List[dict]:
+        if self._account is None:
+            return []
+        return self._account.get_positions()
+
+    def get_position(self, symbol: str) -> Optional[dict]:
+        if self._account is None:
+            return None
+        return self._account.get_position(
+            normalize_symbol(symbol, exchange="deribit")
+        )
 
     def _execute(
         self,
@@ -276,25 +405,50 @@ class DeribitExecutor:
         reduce_only: bool,
         is_close: bool,
     ) -> ExecutionResult:
+        symbol = normalize_symbol(symbol, exchange="deribit")
+        _assert_preset_allowed(self._config, symbol, "deribit")
+        exchange_qty = _resolve_exchange_qty(
+            "deribit", symbol, qty, self._market_data
+        )
+        result_currency = price_currency_for(symbol, "deribit")
+        filled_scale = None
+        if is_deribit_inverse(symbol):
+            # exchange fills are USD; scale back to approximate base coin
+            mark = None
+            ticker = (
+                self._market_data.get_ticker(symbol)
+                if hasattr(self._market_data, "get_ticker")
+                else None
+            )
+            if ticker:
+                mark = float(ticker.get("mark_price") or 0) or None
+            if mark and mark > 0:
+                filled_scale = 1.0 / mark
+            logger.info(
+                "Deribit inverse size: %.6f base → amount=%.0f USD",
+                qty,
+                exchange_qty,
+            )
         return _run_execution(
             self._config,
             self._order_manager,
             self._market_data,
             symbol,
-            qty,
+            exchange_qty,
             side,
             reduce_only,
             is_close,
-            result_currency="BTC",
+            result_currency=result_currency,
+            requested_qty=qty,
+            filled_qty_scale=filled_scale,
         )
 
 
 class CoincallExecutor:
     """
-    Single-leg Coincall option buyer/seller with phased limit execution.
+    Single-leg Coincall buyer/seller for options and linear perpetuals.
 
-    Prices are USD-denominated. Minimum quantity is 0.01 contracts.
-    Symbol format: ``BTCUSD-28MAR26-100000-C``.
+    Prices are USD-denominated. Perp symbols: ``BTCUSD`` / ``BTC-PERP``.
     """
 
     def __init__(self, config: ExecuteConfig):
@@ -308,6 +462,8 @@ class CoincallExecutor:
             base_url=config.account.base_url,
         )
         self._market_data = components["market_data"]
+        self._executor_adapter = components["executor"]
+        self._account = components.get("account")
         self._order_manager = OrderManager(
             components["executor"],
             exchange_state_map=components["state_map"],
@@ -322,7 +478,6 @@ class CoincallExecutor:
         return cls(load_config(path, load_dotenv=load_dotenv))
 
     def buy(self, symbol: str, qty: float, reduce_only: bool = False) -> ExecutionResult:
-        """Buy ``qty`` contracts (min 0.01). Symbol e.g. ``BTCUSD-28MAR26-100000-C``."""
         return self._execute(symbol, qty, "buy", reduce_only, is_close=reduce_only)
 
     def sell(
@@ -331,10 +486,33 @@ class CoincallExecutor:
         qty: float,
         reduce_only: Optional[bool] = None,
     ) -> ExecutionResult:
-        """Sell ``qty`` contracts (min 0.01)."""
         if reduce_only is None:
             reduce_only = self._config.execution.sell_reduce_only
         return self._execute(symbol, qty, "sell", reduce_only, is_close=reduce_only)
+
+    def close(self, symbol: str, qty: Optional[float] = None) -> ExecutionResult:
+        symbol = normalize_symbol(symbol, exchange="coincall")
+        if self._account is None:
+            raise RuntimeError("account manager not available")
+        pos = None
+        for p in self._account.get_positions():
+            if p.get("symbol") == symbol:
+                pos = p
+                break
+        if pos is None:
+            return _failed_result(
+                symbol, "sell", qty or 0.0, 0, time.time(), "no open position", "USD"
+            )
+        direction = str(pos.get("direction") or "").lower()
+        side = "sell" if direction in ("buy", "long", "1") else "buy"
+        if qty is None:
+            qty = abs(float(pos.get("size_currency") or pos.get("size") or 0))
+        return self._execute(symbol, qty, side, reduce_only=True, is_close=True)
+
+    def get_positions(self) -> List[dict]:
+        if self._account is None:
+            return []
+        return self._account.get_positions()
 
     def _execute(
         self,
@@ -344,14 +522,20 @@ class CoincallExecutor:
         reduce_only: bool,
         is_close: bool,
     ) -> ExecutionResult:
+        symbol = normalize_symbol(symbol, exchange="coincall")
+        _assert_preset_allowed(self._config, symbol, "coincall")
+        exchange_qty = _resolve_exchange_qty(
+            "coincall", symbol, qty, self._market_data
+        )
         return _run_execution(
             self._config,
             self._order_manager,
             self._market_data,
             symbol,
-            qty,
+            exchange_qty,
             side,
             reduce_only,
             is_close,
-            result_currency="USD",
+            result_currency=price_currency_for(symbol, "coincall"),
+            requested_qty=qty,
         )

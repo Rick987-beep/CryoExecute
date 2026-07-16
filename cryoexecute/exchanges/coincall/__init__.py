@@ -27,7 +27,8 @@ def build_coincall(
     environment: str = "testnet",
     base_url: str = None,
 ):
-    """Construct Coincall auth, market data, and executor instances."""
+    """Construct Coincall auth, market data, executor, and account instances."""
+    from cryoexecute.exchanges.coincall.account import CoincallAccountManager
     from cryoexecute.exchanges.coincall.auth import CoincallAuth
     from cryoexecute.exchanges.coincall.executor import CoincallExecutorAdapter
     from cryoexecute.exchanges.coincall.market_data import CoincallMarketDataAdapter
@@ -42,5 +43,6 @@ def build_coincall(
         "auth": auth,
         "market_data": CoincallMarketDataAdapter(auth),
         "executor": CoincallExecutorAdapter(auth),
+        "account": CoincallAccountManager(auth),
         "state_map": COINCALL_STATE_MAP,
     }

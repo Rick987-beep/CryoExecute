@@ -27,6 +27,7 @@ class DeribitMarketDataAdapter(ExchangeMarketData):
         self._auth = auth
         self._index_cache = None
         self._index_cache_time = 0.0
+        self._instrument_cache: Dict[str, Any] = {}
 
     # ── ExchangeMarketData interface ─────────────────────────────────
 
@@ -140,6 +141,49 @@ class DeribitMarketDataAdapter(ExchangeMarketData):
         Order placement and PnL calculations need native prices.
         The _index_price field allows callers to convert to USD if needed.
         """
+        return self._orderbook_for_option(symbol)
+
+    def get_orderbook(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Orderbook for options (BTC) or futures/perps (USD quote)."""
+        from cryoexecute.instruments import KIND_OPTION, detect_kind
+
+        try:
+            kind = detect_kind(symbol, exchange="deribit")
+        except ValueError:
+            kind = KIND_OPTION
+
+        if kind == KIND_OPTION:
+            return self._orderbook_for_option(symbol)
+        return self._orderbook_for_future(symbol)
+
+    def get_instrument(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Cached ``public/get_instrument`` result for sizing / ticks."""
+        now = time.time()
+        cached = self._instrument_cache.get(symbol)
+        if cached and now - cached[1] < 300:
+            return cached[0]
+
+        resp = self._auth.call(
+            "public/get_instrument", {"instrument_name": symbol}
+        )
+        if "result" not in resp:
+            logger.debug(
+                "Deribit get_instrument failed for %s: %s",
+                symbol,
+                resp.get("error"),
+            )
+            return None
+        result = resp["result"]
+        self._instrument_cache[symbol] = (result, now)
+        return result
+
+    def get_ticker(self, symbol: str) -> Optional[Dict[str, Any]]:
+        resp = self._auth.call("public/ticker", {"instrument_name": symbol})
+        if "result" not in resp:
+            return None
+        return resp["result"]
+
+    def _orderbook_for_option(self, symbol: str) -> Optional[Dict[str, Any]]:
         resp = self._auth.call("public/get_order_book", {
             "instrument_name": symbol,
             "depth": 10,
@@ -151,26 +195,44 @@ class DeribitMarketDataAdapter(ExchangeMarketData):
         ob = resp["result"]
         index_price = float(ob.get("index_price", 0))
 
-        # Normalise to dict format: [{"price": <btc_float>, "qty": <amount>}, ...]
         def to_dicts(levels):
             return [{"price": price, "qty": amount} for price, amount in levels]
 
         return {
-            # bids and asks carry BTC-native prices — Deribit's fill-price denomination.
-            # These are the values to use for all order placement on this exchange.
             "bids": to_dicts(ob.get("bids", [])),
             "asks": to_dicts(ob.get("asks", [])),
-            # 'mark' is USD (mark_price_btc × index_price) — for notional display only.
-            # DO NOT use as an order price on Deribit: submitting a USD value (e.g.
-            # $7.44) as a BTC price (e.g. 7.44 BTC ≈ $550k) causes price_too_high.
             "mark": float(ob.get("mark_price", 0)) * index_price,
-            # '_mark_btc' is the BTC-native mark from the Deribit API.
-            # This is the correct denomination for pricing Deribit limit orders.
-            # LimitFillManager always prefers this field over 'mark'.
             "_mark_btc": float(ob.get("mark_price", 0)),
-            # '_index_price' is the BTC/USD spot rate at snapshot time.
-            # Available for USD↔BTC conversion and denomination validation.
             "_index_price": index_price,
-            # '_currency' explicit denomination tag for type-safe Price construction.
             "_currency": "BTC",
+        }
+
+    def _orderbook_for_future(self, symbol: str) -> Optional[Dict[str, Any]]:
+        resp = self._auth.call("public/get_order_book", {
+            "instrument_name": symbol,
+            "depth": 10,
+        })
+        if "result" not in resp:
+            logger.debug(
+                "Deribit futures orderbook failed for %s: %s",
+                symbol,
+                resp.get("error"),
+            )
+            return None
+
+        ob = resp["result"]
+        index_price = float(ob.get("index_price", 0) or 0)
+        mark = float(ob.get("mark_price", 0) or 0)
+
+        def to_dicts(levels):
+            return [{"price": price, "qty": amount} for price, amount in levels]
+
+        # Futures/perps quote in USD (or USDC linear — same numeric unit for limits).
+        return {
+            "bids": to_dicts(ob.get("bids", [])),
+            "asks": to_dicts(ob.get("asks", [])),
+            "mark": mark,
+            "_mark_btc": None,
+            "_index_price": index_price,
+            "_currency": "USD",
         }

@@ -60,6 +60,14 @@ class ExchangeMarketData(ABC):
         """Get orderbook for a specific option."""
         ...
 
+    def get_orderbook(self, symbol: str) -> Optional[dict]:
+        """Get orderbook for any instrument (option, future, or perpetual).
+
+        Default implementation delegates to ``get_option_orderbook``.
+        Exchange adapters should override for non-option products.
+        """
+        return self.get_option_orderbook(symbol)
+
     def get_mark_price(self, symbol: str) -> Optional[float]:
         """Get the current mark price (USD) for a specific option.
 
@@ -68,7 +76,7 @@ class ExchangeMarketData(ABC):
         implementation if the exchange provides a dedicated endpoint.
         Returns None if the orderbook is unavailable.
         """
-        ob = self.get_option_orderbook(symbol)
+        ob = self.get_orderbook(symbol)
         if ob is None:
             return None
         mark = ob.get("mark")
@@ -120,6 +128,13 @@ class ExchangeAccountManager(ABC):
     def get_open_orders(self, force_refresh: bool = False) -> list:
         """Get currently open orders on the exchange."""
         ...
+
+    def get_position(self, symbol: str) -> Optional[dict]:
+        """Return a single position dict for ``symbol``, or None if flat/missing."""
+        for pos in self.get_positions(force_refresh=True):
+            if pos.get("symbol") == symbol or pos.get("instrument_name") == symbol:
+                return pos
+        return None
 
 
 class ExchangeRFQExecutor(ABC):

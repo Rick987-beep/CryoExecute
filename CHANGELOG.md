@@ -2,6 +2,32 @@
 
 All notable changes to CryoExecute are documented in this file.
 
+## [0.3.0] — 2026-07-16
+
+### Added
+
+- **Perpetuals and dated futures** alongside options on Deribit and Coincall.
+- Derivative execution presets (separate from option schedules):
+  - `perp_default` — passive 1m → fair 1m → aggressive 1m (0.5% buffer, reprice every 10s, ~3 min)
+  - `perp_fast` — aggressive 1m (0.5% buffer, reprice every 10s, ~1 min)
+  - `market` — single market order (~30 s); refused on option symbols
+- Public `qty` in **base coin** for derivatives; Deribit inverse converts to USD notional.
+- `ex.close(symbol)`, `ex.get_positions()`, `ex.get_position(symbol)` (Deribit).
+- Instrument helpers (`cryoexecute/instruments.py`) and sizing (`cryoexecute/sizing.py`).
+- Coincall futures REST routing (`/open/futures/...`); Deribit futures-aware tick/qty snap.
+- Probe tests (`tests/probe/`) and Deribit testnet live perp roundtrips (`tests/live/test_deribit_perp_live.py`).
+
+### Changed
+
+- Package version `0.2.0` → `0.3.0`.
+- Option presets `default` / `fast` / `patient` **unchanged** (still ~7 min / ~1 min / ~7 min).
+- FillManager snapshot builder tolerates missing/`None` `_mark_btc` (USD futures books).
+
+### Compatibility
+
+- Existing option configs and `preset = "default"|"fast"|"patient"` behaviour unchanged.
+- Derivative-only presets raise `ValueError` if used on option symbols.
+
 ## [0.2.0] — 2026-07-09
 
 ### Added

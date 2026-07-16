@@ -3,64 +3,84 @@ Deribit Executor Adapter
 
 Implements ExchangeExecutor for Deribit via REST JSON-RPC.
 
+Supports options (BTC premium), inverse futures/perps (USD amount), and
+linear USDC futures/perps (base-coin amount).
+
 Key differences from Coincall:
   - Separate /private/buy and /private/sell endpoints (no side parameter)
   - String order states ("open", "filled", "cancelled", "rejected")
-  - Prices are in BTC (the adapter accepts BTC prices for order placement)
-  - Variable tick sizes: price < 0.005 BTC → tick 0.0001, ≥ 0.005 → tick 0.0005
-  - Min order size: 0.1 contracts
-  - `label` field replaces `clientOrderId` (max 64 chars)
-  - `order_id` does NOT change on edit (replaced=true)
+  - ``label`` field replaces ``clientOrderId`` (max 64 chars)
+  - ``order_id`` does NOT change on edit (replaced=true)
 
 Response normalization for order_manager:
   get_order_status() returns a dict with keys: state, fillQty, avgPrice, orderId
   matching what the order_manager already reads.
 """
 
+from __future__ import annotations
+
 import logging
 import math
 from typing import Optional
 
 from cryoexecute.exchanges.base import ExchangeExecutor
+from cryoexecute.instruments import (
+    KIND_OPTION,
+    detect_kind,
+    is_deribit_inverse,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def _snap_to_tick(price: float) -> float:
-    """
-    Snap a BTC price to the valid Deribit tick size.
-
-    Rules (from tick_size_steps):
-      price < 0.005 BTC  → tick = 0.0001
-      price >= 0.005 BTC → tick = 0.0005
-    """
+def _snap_option_price(price: float) -> float:
+    """Snap a BTC option premium to Deribit tick size."""
     if price <= 0:
         return price
     tick = 0.0005 if price >= 0.005 else 0.0001
     snapped = round(math.floor(price / tick) * tick, 4)
-    return max(snapped, tick)  # never send 0.0 — clamp to minimum valid tick
+    return max(snapped, tick)
 
 
-def _snap_qty(qty: float) -> float:
-    """
-    Snap a contract quantity to Deribit's minimum lot size (0.1 contracts).
-
-    Deribit requires quantities to be a multiple of 0.1. When the order
-    manager computes a remaining qty after a partial fill — e.g.
-    10.0 - 9.4 — IEEE 754 arithmetic produces 0.5999999999999996 instead
-    of 0.6. Sending that raw float fails Deribit validation with
-    'Invalid params'. Rounding here at the outbound boundary, mirroring
-    how _snap_to_tick normalises prices, ensures the exchange always
-    receives a clean value regardless of how the qty was derived.
-    """
+def _snap_option_qty(qty: float) -> float:
+    """Snap option quantity to Deribit's 0.1 contract lot."""
     return round(round(qty / 0.1) * 0.1, 1)
+
+
+def _snap_to_step(value: float, step: float) -> float:
+    if step <= 0 or value <= 0:
+        return value
+    n = max(1, int(math.floor(value / step + 0.5)))
+    snapped = n * step
+    if step >= 1:
+        return float(int(round(snapped)))
+    decimals = max(0, min(8, int(round(-math.log10(step))) + 2))
+    return round(snapped, decimals)
+
+
+def _default_contract_size(symbol: str) -> float:
+    if symbol.upper().startswith("ETH"):
+        return 1.0
+    return 10.0
+
+
+def _default_future_tick(symbol: str) -> float:
+    s = symbol.upper()
+    if "ETH" in s and "PERPETUAL" in s:
+        return 0.05
+    if "PERPETUAL" in s:
+        return 0.5
+    if s.startswith("ETH"):
+        return 0.25
+    return 2.5
 
 
 class DeribitExecutorAdapter(ExchangeExecutor):
     """Order placement, cancellation, and status for Deribit."""
 
-    def __init__(self, auth):
+    def __init__(self, auth, market_data=None):
         self._auth = auth
+        self._market_data = market_data
 
     def place_order(
         self,
@@ -76,28 +96,26 @@ class DeribitExecutorAdapter(ExchangeExecutor):
         Place an order on Deribit.
 
         Args:
-            symbol: Deribit instrument name (e.g. "BTC-28MAR26-100000-C")
-            qty: Order size in contracts (min 0.1)
-            side: "buy" or "sell" (string)
-            order_type: 1=limit (default), 2=market (Coincall convention kept for compat)
-            price: Limit price in BTC (required for limit orders)
-            client_order_id: Maps to Deribit `label` (max 64 chars)
+            symbol: Instrument name
+            qty: Exchange amount (USD for inverse futures; contracts/base otherwise)
+            side: "buy" or "sell"
+            order_type: 1=limit, 2=market
+            price: Limit price (BTC for options, USD for inverse futures)
+            client_order_id: Maps to Deribit ``label`` (max 64 chars)
             reduce_only: Whether this is a reduce-only order
-
-        Returns:
-            Dict with orderId on success, None on failure.
         """
-        # Deribit uses separate endpoints per side
         method = "private/buy" if side == "buy" else "private/sell"
+        kind = detect_kind(symbol, exchange="deribit")
+        amount = self._snap_amount(symbol, qty, kind)
 
         params = {
             "instrument_name": symbol,
-            "amount": _snap_qty(qty),
+            "amount": amount,
             "type": "market" if order_type == 2 else "limit",
         }
 
         if order_type != 2 and price is not None:
-            params["price"] = _snap_to_tick(price)
+            params["price"] = self._snap_price(symbol, float(price), kind)
 
         if client_order_id:
             params["label"] = client_order_id[:64]
@@ -110,9 +128,15 @@ class DeribitExecutorAdapter(ExchangeExecutor):
         if not self._auth.is_successful(resp):
             error = resp.get("error", {})
             logger.error(
-                f"Deribit place_order failed: {error.get('message', 'unknown')} "
-                f"(code={error.get('code')}, symbol={symbol}, side={side}, "
-                f"qty={qty}, price={price})"
+                "Deribit place_order failed: %s (code=%s, symbol=%s, side=%s, "
+                "qty=%s, amount=%s, price=%s)",
+                error.get("message", "unknown"),
+                error.get("code"),
+                symbol,
+                side,
+                qty,
+                amount,
+                price,
             )
             return None
 
@@ -120,9 +144,13 @@ class DeribitExecutorAdapter(ExchangeExecutor):
         order = result.get("order", {})
 
         logger.info(
-            f"Deribit order placed: {order.get('order_id')} "
-            f"{side} {qty} {symbol} @ {order.get('price')} BTC "
-            f"state={order.get('order_state')}"
+            "Deribit order placed: %s %s %s %s @ %s state=%s",
+            order.get("order_id"),
+            side,
+            amount,
+            symbol,
+            order.get("price"),
+            order.get("order_state"),
         )
 
         return {
@@ -133,35 +161,33 @@ class DeribitExecutorAdapter(ExchangeExecutor):
             "avgPrice": float(order.get("average_price", 0)),
             "symbol": order.get("instrument_name", symbol),
             "side": side,
-            "qty": float(order.get("amount", qty)),
-            "price": float(order.get("price", 0)),
-            # Immediate fills (if order crossed the spread)
+            "qty": float(order.get("amount", amount)),
+            "price": float(order.get("price", 0) or 0),
             "_trades": result.get("trades", []),
         }
 
     def cancel_order(self, order_id: str) -> bool:
-        """Cancel an order by Deribit order_id."""
         resp = self._auth.call("private/cancel", {"order_id": order_id})
         if self._auth.is_successful(resp):
-            logger.info(f"Deribit order cancelled: {order_id}")
+            logger.info("Deribit order cancelled: %s", order_id)
             return True
         error = resp.get("error", {})
         logger.warning(
-            f"Deribit cancel failed for {order_id}: "
-            f"{error.get('message', 'unknown')} (code={error.get('code')})"
+            "Deribit cancel failed for %s: %s (code=%s)",
+            order_id,
+            error.get("message", "unknown"),
+            error.get("code"),
         )
         return False
 
     def get_order_status(self, order_id: str) -> Optional[dict]:
-        """
-        Query current order status.
-
-        Returns normalized dict with keys the order_manager expects:
-          state, fillQty, avgPrice, orderId
-        """
         resp = self._auth.call("private/get_order_state", {"order_id": order_id})
         if not self._auth.is_successful(resp):
-            logger.debug(f"Deribit get_order_state failed for {order_id}: {resp.get('error')}")
+            logger.debug(
+                "Deribit get_order_state failed for %s: %s",
+                order_id,
+                resp.get("error"),
+            )
             return None
 
         o = resp["result"]
@@ -173,9 +199,73 @@ class DeribitExecutorAdapter(ExchangeExecutor):
             "symbol": o.get("instrument_name", ""),
             "side": o.get("direction", ""),
             "clientOrderId": o.get("label", ""),
-            "price": float(o.get("price", 0)),
+            "price": float(o.get("price", 0) or 0),
             "qty": float(o.get("amount", 0)),
             "_replaced": o.get("replaced", False),
             "_order_type": o.get("order_type", ""),
             "_cancel_reason": o.get("cancel_reason", ""),
         }
+
+    def close_position(self, symbol: str, order_type: str = "market") -> Optional[dict]:
+        """Close entire position via ``private/close_position``."""
+        params = {"instrument_name": symbol, "type": order_type}
+        resp = self._auth.call("private/close_position", params)
+        if not self._auth.is_successful(resp):
+            error = resp.get("error", {})
+            logger.error(
+                "Deribit close_position failed for %s: %s",
+                symbol,
+                error.get("message", error),
+            )
+            return None
+        result = resp.get("result") or {}
+        order = result.get("order") or result
+        return {
+            "orderId": str(order.get("order_id", "")),
+            "state": order.get("order_state", ""),
+            "fillQty": float(order.get("filled_amount", 0) or 0),
+            "avgPrice": float(order.get("average_price", 0) or 0),
+            "symbol": symbol,
+            "_trades": result.get("trades", []),
+            "raw": result,
+        }
+
+    def _snap_amount(self, symbol: str, qty: float, kind: str) -> float:
+        if kind == KIND_OPTION:
+            return _snap_option_qty(qty)
+        if is_deribit_inverse(symbol):
+            step = self._contract_size(symbol)
+            return _snap_to_step(qty, step)
+        # linear: snap to min trade amount when known
+        min_amt = self._min_trade_amount(symbol) or 0.0001
+        return _snap_to_step(qty, min_amt)
+
+    def _snap_price(self, symbol: str, price: float, kind: str) -> float:
+        if kind == KIND_OPTION:
+            return _snap_option_price(price)
+        tick = self._tick_size(symbol) or _default_future_tick(symbol)
+        return _snap_to_step(price, tick)
+
+    def _instrument_meta(self, symbol: str) -> dict:
+        if self._market_data is not None and hasattr(self._market_data, "get_instrument"):
+            meta = self._market_data.get_instrument(symbol)
+            if meta:
+                return meta
+        return {}
+
+    def _contract_size(self, symbol: str) -> float:
+        meta = self._instrument_meta(symbol)
+        size = meta.get("contract_size")
+        if size:
+            return float(size)
+        return _default_contract_size(symbol)
+
+    def _tick_size(self, symbol: str) -> Optional[float]:
+        meta = self._instrument_meta(symbol)
+        tick = meta.get("tick_size")
+        return float(tick) if tick else None
+
+    def _min_trade_amount(self, symbol: str) -> Optional[float]:
+        meta = self._instrument_meta(symbol)
+        amt = meta.get("min_trade_amount")
+        return float(amt) if amt else None

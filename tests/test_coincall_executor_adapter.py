@@ -5,18 +5,18 @@ from unittest.mock import MagicMock
 from cryoexecute.exchanges.coincall.executor import (
     CoincallExecutorAdapter,
     _side_to_int,
-    _snap_price,
-    _snap_qty,
+    _snap_option_price,
+    _snap_option_qty,
 )
 
 
 def test_snap_qty_minimum_lot():
-    assert _snap_qty(0.011) == 0.01
-    assert _snap_qty(0.06) == 0.06
+    assert _snap_option_qty(0.011) == 0.01
+    assert _snap_option_qty(0.06) == 0.06
 
 
 def test_snap_price_two_decimals():
-    assert _snap_price(12.3456) == 12.35
+    assert _snap_option_price(12.3456) == 12.35
 
 
 def test_side_to_int():
@@ -38,7 +38,9 @@ def test_place_order_sends_usd_price_and_snapped_qty():
     )
     assert result is not None
     assert result["orderId"] == "12345"
+    path = auth.post.call_args[0][0]
     payload = auth.post.call_args[0][1]
+    assert path == "/open/option/order/create/v1"
     assert payload["qty"] == 0.01
     assert payload["price"] == 12.35
     assert payload["tradeSide"] == 1

@@ -1,5 +1,8 @@
 # Same as execute.example.toml — coincall-main production account.
 # Prefer: cp execute.example.toml execute.toml
+#
+# Options: preset = "default" | "fast" | "patient"
+# Perps:   preset = "perp_default" | "perp_fast" | "market"  (e.g. buy "BTCUSD")
 
 [account]
 name = "coincall-main"
@@ -9,7 +12,8 @@ api_key = "${COINCALL_API_KEY_PROD}"
 api_secret = "${COINCALL_API_SECRET_PROD}"
 
 [execution]
-# default = passive → fair → aggressive (~7 min).  Use fast only for smoke tests.
+# Options default = passive → fair → aggressive (~7 min).
+# For BTCUSD / BTC-PERP use perp_default (~3 min) or market (~30 s).
 preset = "default"
 
 [logging]

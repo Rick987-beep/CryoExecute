@@ -185,3 +185,60 @@ class CoincallMarketDataAdapter(ExchangeMarketData):
         # USD denomination — required by FillManager._build_snapshot()
         depth["_currency"] = "USD"
         return depth
+
+    def get_orderbook(self, symbol: str) -> Optional[Dict[str, Any]]:
+        from cryoexecute.instruments import KIND_OPTION, detect_kind, normalize_symbol
+
+        symbol = normalize_symbol(symbol, exchange="coincall")
+        try:
+            kind = detect_kind(symbol, exchange="coincall")
+        except ValueError:
+            kind = KIND_OPTION
+
+        if kind == KIND_OPTION:
+            return self.get_option_orderbook(symbol)
+        return self._futures_orderbook(symbol)
+
+    def _futures_orderbook(self, symbol: str) -> Optional[Dict[str, Any]]:
+        # Docs show both BTCUSD and BTC-USD; try API symbol first.
+        for query_symbol in (symbol, symbol.replace("USD", "-USD") if "USD" in symbol else symbol):
+            response = self._auth.get(
+                f"/open/futures/market/orderbook?symbol={query_symbol}&depth=10"
+            )
+            if not self._auth.is_successful(response):
+                continue
+            data = response.get("data") or {}
+            bids_raw = data.get("bids") or []
+            asks_raw = data.get("asks") or []
+
+            def to_dicts(levels):
+                out = []
+                for level in levels:
+                    if isinstance(level, (list, tuple)) and len(level) >= 2:
+                        out.append({"price": float(level[0]), "qty": float(level[1])})
+                    elif isinstance(level, dict):
+                        out.append({
+                            "price": float(level.get("price", 0)),
+                            "qty": float(level.get("qty") or level.get("size") or 0),
+                        })
+                return out
+
+            bids = to_dicts(bids_raw)
+            asks = to_dicts(asks_raw)
+            mark = 0.0
+            if bids and asks:
+                mark = (bids[0]["price"] + asks[0]["price"]) / 2.0
+            elif bids:
+                mark = bids[0]["price"]
+            elif asks:
+                mark = asks[0]["price"]
+
+            return {
+                "bids": bids,
+                "asks": asks,
+                "mark": mark,
+                "_currency": "USD",
+                "_index_price": mark,
+            }
+        logger.error("Failed to get Coincall futures orderbook for %s", symbol)
+        return None

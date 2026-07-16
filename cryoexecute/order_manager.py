@@ -281,8 +281,9 @@ class OrderManager:
         symbol: str,
         side: str,
         qty: float,
-        price: Any,  # Price object (preferred) or float (legacy)
+        price: Any = None,  # Price / float for limit; None for market
         reduce_only: bool = False,
+        order_type: int = 1,  # 1=limit, 2=market
     ) -> Optional[OrderRecord]:
         """
         Place an order, or return the existing live order if one already
@@ -341,23 +342,33 @@ class OrderManager:
         self._next_client_id += 1
         client_order_id = str(self._next_client_id)
 
-        # --- Denomination guard ---
-        if isinstance(price, Price) and self._expected_denomination is not None:
-            if price.currency != self._expected_denomination:
-                raise DenominationError(
-                    f"Price denomination mismatch: got {price.currency.value}, "
-                    f"expected {self._expected_denomination.value} for {symbol}"
+        is_market = order_type == 2
+        if is_market:
+            price_for_executor = None
+        else:
+            if price is None:
+                logger.error(
+                    f"OrderManager: limit order for {symbol} requires a price"
                 )
-
-        # --- Extract numeric price for executor ---
-        price_for_executor = price.amount if isinstance(price, Price) else float(price)
+                return None
+            # --- Denomination guard ---
+            if isinstance(price, Price) and self._expected_denomination is not None:
+                if price.currency != self._expected_denomination:
+                    raise DenominationError(
+                        f"Price denomination mismatch: got {price.currency.value}, "
+                        f"expected {self._expected_denomination.value} for {symbol}"
+                    )
+            # --- Extract numeric price for executor ---
+            price_for_executor = (
+                price.amount if isinstance(price, Price) else float(price)
+            )
 
         # --- Place via executor ---
         result = self._executor.place_order(
             symbol=symbol,
             qty=qty,
             side=side,
-            order_type=1,
+            order_type=order_type,
             price=price_for_executor,
             client_order_id=client_order_id,
             reduce_only=reduce_only,
@@ -373,7 +384,12 @@ class OrderManager:
 
         # --- Extract fee from immediate fills (if any) ---
         trades = result.get("_trades", [])
-        fee_currency = price.currency if isinstance(price, Price) else Currency.BTC
+        if isinstance(price, Price):
+            fee_currency = price.currency
+        elif self._expected_denomination is not None:
+            fee_currency = self._expected_denomination
+        else:
+            fee_currency = Currency.BTC
         fee = extract_fee(trades, fee_currency) if trades else None
 
         # --- Capture fill info from immediate fills ---
@@ -422,8 +438,13 @@ class OrderManager:
             "symbol": symbol,
             "side": side,
             "qty": qty,
-            "price": float(price),
+            "price": (
+                None if price is None
+                else float(price.amount) if hasattr(price, "amount")
+                else float(price)
+            ),
             "purpose": purpose.value,
+            "order_type": order_type,
         })
         return record
 
@@ -812,7 +833,11 @@ class OrderManager:
             "symbol": record.symbol,
             "side": record.side,
             "qty": record.qty,
-            "price": float(record.price),
+            "price": (
+                None if record.price is None
+                else float(record.price.amount) if hasattr(record.price, "amount")
+                else float(record.price)
+            ),
             "status": record.status.value,
             "filled_qty": record.filled_qty,
         }
